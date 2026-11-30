@@ -31,6 +31,9 @@ import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 from matplotlib.patches import Rectangle  # noqa: E402
 
+from aureas.collation import remove_vertical_lines  # noqa: E402
+from aureas.config import DEFAULTS  # noqa: E402
+from aureas.denoising import denoise  # noqa: E402
 from aureas.io import load_audio  # noqa: E402
 from aureas.library import Library  # noqa: E402
 from aureas.matlab_compat import spectrogram  # noqa: E402
@@ -63,23 +66,122 @@ lib_path = Path(ARGS.library) if ARGS.library else res.path.parent / "sonotypes.
 
 
 # ------------------------------------------------------- spectrogram images
-@st.cache_data(max_entries=2000, show_spinner=False)
-def spec_png(path: str, t0: float, t1: float, f0: float, f1: float, ctx: float,
-             fpad: float, w: float, h: float, box: bool, channel: int = 1) -> bytes:
-    a, b = max(0.0, t0 - ctx), t1 + ctx
+SPEC_MODES = [
+    "Raw (dB)",
+    "Aureas denoise",
+    "Feature spectrogram (NR_nS > Aureas > CC)",
+]
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def _collation_feature_spec(path: str, channel: int, cfg_key: str):
+    """Compute and cache the Flow II feature spectrogram (NR_nS > Aureas > CC) for one recording."""
+    import json
+    import noisereduce as nr_orig
+
+    cfg = json.loads(cfg_key)
+    sp = cfg.get("spectrogram", DEFAULTS["spectrogram"])
+    dn = cfg.get("denoising", DEFAULTS["denoising"])
+    col = {**DEFAULTS["collation"], **cfg.get("collation", {})}
+
+    x, fs = load_audio(path, channel)
+    x_nr = nr_orig.reduce_noise(
+        y=x, sr=fs, n_fft=sp["nfft"], hop_length=sp["nwin"] - sp["noverlap"],
+        win_length=sp["nwin"], prop_decrease=1, use_torch=False, **col["nr_audio_kw"],
+    )
+    S_nr, f, t, P_nr = spectrogram(x_nr, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
+    if col.get("feature_source", "psd") == "psd":
+        I_db = denoise(P_nr, nwin=P_nr.shape[0] - 1, sigma=dn["gaussian_sigma"],
+                       smooth_span=dn["mode_smooth_span"])
+    else:
+        S_mag = np.abs(S_nr)
+        I_db = denoise(S_mag, nwin=S_mag.shape[0] - 1, sigma=dn["gaussian_sigma"],
+                       smooth_span=dn["mode_smooth_span"])
+    I_cc = remove_vertical_lines(I_db, **col["click_kw"])
+    return I_cc, f[1:], t, fs
+
+
+def _cfg_json() -> str:
+    import json
+    return json.dumps({
+        "spectrogram": res.config.get("spectrogram", DEFAULTS["spectrogram"]),
+        "denoising": res.config.get("denoising", DEFAULTS["denoising"]),
+        "collation": res.config.get("collation", DEFAULTS["collation"]),
+    }, sort_keys=True)
+
+
+def _spec_slice(path: str, a: float, b: float, lo_f: float, hi_f: float,
+                nwin_default: int, overlap_frac: float, spec_mode: str, channel: int):
+    """Return (img, t_extent_0, t_extent_1, lo_f, hi_f, is_denoised) for [a, b] x [lo_f, hi_f]."""
+    if spec_mode == "Feature spectrogram (NR_nS > Aureas > CC)":
+        I_cc, f_rows, t_full, fs = _collation_feature_spec(path, channel, _cfg_json())
+        hi_f = min(hi_f, fs / 2)
+        rows = (f_rows >= lo_f) & (f_rows <= hi_f)
+        cols = (t_full >= a) & (t_full <= b)
+        if not cols.any():
+            c0 = int(np.clip(np.searchsorted(t_full, a), 0, max(len(t_full) - 1, 0)))
+            cols = slice(c0, c0 + 1)
+            t0_ext, t1_ext = a, b
+        else:
+            sp = res.config.get("spectrogram", DEFAULTS["spectrogram"])
+            half_win = sp["nwin"] / 2 / fs
+            t_sel = t_full[cols]
+            t0_ext, t1_ext = float(t_sel[0] - half_win), float(t_sel[-1] + half_win)
+        return I_cc[rows][:, cols], t0_ext, t1_ext, lo_f, hi_f, True
+
     x, fs = load_audio(path, channel, a, b)
-    nwin = 512 if fs <= 96000 else 1024
+    nwin = nwin_default if fs <= 96000 else nwin_default * 2
     if len(x) < nwin:
         x = np.pad(x, (0, nwin - len(x)))
-    S, f, t, P = spectrogram(x, fs, nwin, int(nwin * 0.75), nwin)
-    db = 10 * np.log10(P + 1e-20)
-    lo_f, hi_f = max(0.0, f0 - fpad), min(fs / 2, f1 + fpad)
-    rows = (f >= lo_f) & (f <= hi_f)
-    img = db[rows]
-    vmax = np.percentile(img, 99.5) if img.size else 0
+    noverlap = int(nwin * overlap_frac)
+    S, f, t, P = spectrogram(x, fs, nwin, noverlap, nwin)
+    hi_f = min(hi_f, fs / 2)
+    if spec_mode == "Aureas denoise":
+        dn = res.config.get("denoising", DEFAULTS["denoising"])
+        I3 = denoise(P, nwin=P.shape[0] - 1, sigma=dn["gaussian_sigma"],
+                     smooth_span=dn["mode_smooth_span"])
+        f_rows = f[1:]
+        rows = (f_rows >= lo_f) & (f_rows <= hi_f)
+        img = I3[rows]
+        is_den = True
+    else:
+        db = 10 * np.log10(P + 1e-20)
+        rows = (f >= lo_f) & (f <= hi_f)
+        img = db[rows]
+        is_den = False
+    t0_ext = float(a + t[0] - nwin / 2 / fs)
+    t1_ext = float(a + t[-1] + nwin / 2 / fs)
+    return img, t0_ext, t1_ext, lo_f, hi_f, is_den
+
+
+def _spec_mode() -> str:
+    mode = st.session_state.get("spec_mode", SPEC_MODES[0])
+    if mode == SPEC_MODES[2]:
+        import importlib.util
+        if importlib.util.find_spec("noisereduce") is None:
+            return SPEC_MODES[1]
+    return mode
+
+
+@st.cache_data(max_entries=2000, show_spinner=False)
+def spec_png(path: str, t0: float, t1: float, f0: float, f1: float, ctx: float,
+             fpad: float, w: float, h: float, box: bool, channel: int = 1,
+             spec_mode: str = SPEC_MODES[0]) -> bytes:
+    a, b = max(0.0, t0 - ctx), t1 + ctx
+    lo_f, hi_f = max(0.0, f0 - fpad), f1 + fpad
+    img, ext_a, ext_b, lo_f, hi_f, is_den = _spec_slice(
+        path, a, b, lo_f, hi_f, 512, 0.75, spec_mode, channel
+    )
+    if is_den:
+        vmin = 0.0
+        vmax = float(np.percentile(img, 99.5)) if img.size else 1.0
+        vmax = max(vmax, 1e-6)
+    else:
+        vmax = float(np.percentile(img, 99.5)) if img.size else 0.0
+        vmin = vmax - 45.0
     fig, ax = plt.subplots(figsize=(w, h), dpi=110)
-    ax.imshow(img, origin="lower", aspect="auto", cmap="Blues", vmin=vmax - 45, vmax=vmax,
-              extent=[a + t[0] - nwin / 2 / fs, a + t[-1] + nwin / 2 / fs, lo_f / 1000, hi_f / 1000])
+    ax.imshow(img, origin="lower", aspect="auto", cmap="Blues", vmin=vmin, vmax=vmax,
+              extent=[ext_a, ext_b, lo_f / 1000, hi_f / 1000])
     if box:
         ax.add_patch(Rectangle((t0, f0 / 1000), t1 - t0, (f1 - f0) / 1000, fill=False,
                                ec="#d62728", lw=1.4))
@@ -104,12 +206,12 @@ def clip(path: str, t0: float, t1: float, pad: float, channel: int = 1):
 
 def thumb(r, w=2.0, h=1.3):
     return spec_png(r.Path, r.Start, r.End, r.FminVoc, r.FmaxVoc, 0.1, 300, w, h, False,
-                    res.config.get("channel", 1))
+                    res.config.get("channel", 1), _spec_mode())
 
 
 def context(r, ctx=1.5):
     return spec_png(r.Path, r.Start, r.End, r.FminVoc, r.FmaxVoc, ctx, 2000, 9, 3.2, True,
-                    res.config.get("channel", 1))
+                    res.config.get("channel", 1), _spec_mode())
 
 
 def segment_detail(r, key):
@@ -134,21 +236,21 @@ def audio_duration(path: str) -> float:
 
 @st.cache_data(max_entries=200, show_spinner=False)
 def recording_png(path: str, a: float, b: float, f0: float, f1: float, boxes: tuple,
-                  show_text: bool, channel: int = 1) -> bytes:
+                  show_text: bool, channel: int = 1,
+                  spec_mode: str = SPEC_MODES[0]) -> bytes:
     """Spectrogram of [a, b] s with one rectangle per segment.
     ``boxes`` = ((t0, t1, flo, fhi, colour, text, dashed), ...)"""
-    x, fs = load_audio(path, channel, a, b)
-    nwin = 1024 if fs <= 96000 else 2048
-    if len(x) < nwin:
-        x = np.pad(x, (0, nwin - len(x)))
-    S, f, t, P = spectrogram(x, fs, nwin, nwin // 2, nwin)
-    db = 10 * np.log10(P + 1e-20)
-    hi_f = min(f1, fs / 2)
-    rows = (f >= f0) & (f <= hi_f)
-    img = db[rows]
-    vmax = np.percentile(img, 99.7) if img.size else 0
-    floor = np.percentile(img, 60) if img.size else vmax - 50     # noise floor -> white
-    vmin = max(vmax - 50, floor)
+    img, _, _, f0, hi_f, is_den = _spec_slice(
+        path, a, b, f0, f1, 1024, 0.5, spec_mode, channel
+    )
+    if is_den:
+        vmin = 0.0
+        vmax = float(np.percentile(img, 99.7)) if img.size else 1.0
+        vmax = max(vmax, 1e-6)
+    else:
+        vmax = float(np.percentile(img, 99.7)) if img.size else 0.0
+        floor = float(np.percentile(img, 60)) if img.size else vmax - 50.0
+        vmin = max(vmax - 50.0, floor)
     width = float(np.clip(6 + (b - a) * 0.12, 12, 22))
     fig, ax = plt.subplots(figsize=(width, 4.6), dpi=110)
     ax.imshow(img, origin="lower", aspect="auto", cmap="Greys", vmin=vmin, vmax=vmax,
@@ -210,11 +312,20 @@ def fmt_hz(v):
 # ------------------------------------------------------------------ header
 meta = res.meta
 st.markdown(f"### 🔊 Aureas · {Path(res.config.get('audio_dir') or '').name}")
-h = st.columns(4)
+h = st.columns([1, 1, 1, 1, 2])
 h[0].metric("Segments", f"{meta['n_segments']:,}")
 h[1].metric("Recordings", meta["n_files"])
 h[2].metric("Classes", len(res.clusters) - 1, help="without the NIC")
 h[3].metric("Mode", meta["mode"])
+default_spec = 2 if "flow" in seg.columns else 0
+spec_choice = h[4].selectbox(
+    "Spectrogram view", SPEC_MODES, index=default_spec, key="spec_mode",
+    help="Raw dB, Aureas denoised, or Flow II feature spectrogram (NR_nS > Aureas > CC)",
+)
+if spec_choice == SPEC_MODES[2]:
+    import importlib.util
+    if importlib.util.find_spec("noisereduce") is None:
+        st.warning("`noisereduce` is not installed; falling back to Aureas denoise.")
 
 tab_c, tab_r, tab_s, tab_a, tab_e = st.tabs(["Clusters", "Recordings", "Segments", "Activity", "Export"])
 
@@ -383,7 +494,7 @@ with tab_r:
                       for r in vis.itertuples())
         with st.spinner("Drawing spectrogram…"):
             png = recording_png(path, float(win[0]), float(win[1]), fr[0] * 1000, fr[1] * 1000,
-                                boxes, show_text, res.config.get("channel", 1))
+                                boxes, show_text, res.config.get("channel", 1), _spec_mode())
         st.image(png, use_container_width=True)
 
         # legend: colour, class, segments in this window
