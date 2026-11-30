@@ -16,11 +16,20 @@ from .features import extract_features, feature_names, lfcc
 from .lamda import LAMDA, representatives
 from .library import Library
 from .normalization import MinMaxScaler
-from .pipeline import explore, search, segment_file, segment_folder
+from .pipeline import (
+    explore,
+    explore_collation,
+    search,
+    segment_file,
+    segment_file_collation,
+    segment_folder,
+    segment_folder_collation,
+)
 from .results import Results
 from .segmentation import detect_events
 
 __version__ = "0.1.0"
 __all__ = ["DEFAULTS", "load_config", "denoise", "detect_events", "extract_features",
            "feature_names", "lfcc", "MinMaxScaler", "LAMDA", "representatives", "Library",
-           "explore", "search", "segment_file", "segment_folder", "Results"]
+           "explore", "explore_collation", "search", "segment_file", "segment_file_collation",
+           "segment_folder", "segment_folder_collation", "Results"]

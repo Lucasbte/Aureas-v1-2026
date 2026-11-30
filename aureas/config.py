@@ -22,12 +22,42 @@ DEFAULTS: dict = {
     "features": {"fdom_mode": "legacy"},    # "legacy" = Fdom as computed by the MATLAB app (default, equivalent results); "correct" = un-mirrored Fdom
     # mad: binomial | gauss ; gad: 3pi | minmax | sumprob (LAMDA_unsup.m options;
     # the MATLAB app always used binomial + 3pi with ex_level 1)
-    "lamda": {"n_iter": 30, "nic_init": "auto", "alpha_cut": 0.8,
+    "lamda": {"n_iter": 10, "nic_init": "auto", "alpha_cut": 0.8,
               "mad": "binomial", "gad": "3pi", "ex_level": 1.0, "matlab_sumprob": True},
     "evaluation": {"stability_runs": 5, "confident_membership": 0.9, "seed": 0},
     # Memberships.csv has one column per class for every segment and can take
     # tens of GB on large runs; memberships are always kept in arrays.npz.
     "export": {"memberships_csv": True},
+    "collation": {
+        "top_x": {"Linear": 5, "Logmelspec": 5},
+        "energy_density_mode": "power",
+        "overlap_min_frac": 0.0,
+        "n_mels": 128,
+        "fmin": 200.0,
+        "n_up": 1024,
+        "min_linear_bins": 0,
+        "nr_db_floor": 0.0,
+        "chunk_cols": 4096,
+        "max_bandwidth": 16000.0,
+        "feature_source": "psd",
+        "snap_to_grid": True,
+        "enforce_min_size": False,
+        "click_kw": {
+            "mad_factor": 5.0, "min_frac": 0.7, "window": 16,
+            "pad_cols": 1, "side_cols": 6, "texture": True, "seed": 42,
+        },
+        "nr_img_kw": {
+            "stationary": False, "is_stft": True,
+            "thresh_n_mult_nonstationary": 1, "sigmoid_slope_nonstationary": 10,
+            "time_constant_s": 1, "freq_mask_smooth_hz": 500,
+            "time_mask_smooth_ms": 50, "prop_decrease": 0.4,
+        },
+        "nr_audio_kw": {
+            "stationary": False, "thresh_n_mult_nonstationary": 1,
+            "sigmoid_slope_nonstationary": 10, "time_constant_s": 1,
+            "freq_mask_smooth_hz": 500, "time_mask_smooth_ms": 50,
+        },
+    },
 }
 
 

@@ -20,6 +20,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .collation import (
+    CORE_COLS,
+    META_COLS,
+    align_features,
+    detect_collated_events,
+    snap_boxes,
+)
 from .config import load_config
 from .denoising import denoise
 from .features import extract_features, feature_names
@@ -43,6 +50,22 @@ def _seg_params(cfg) -> SegmentationParams:
                               s["min_area"], s["max_area"], s["min_extent"], s["min_eccentricity"])
 
 
+def _build_segment_table(path: Path, d: dict, tab: pd.DataFrame, fs: float,
+                         bmin: float, bmax: float, extra_cols: dict | None = None) -> pd.DataFrame:
+    data = {
+        "File": path.name, "Month": d["month"], "Day": d["day"], "Hour": d["hour"],
+        "Minute": d["minute"], "Start": tab.get("t_start", []), "End": tab.get("t_end", []),
+        "Length": (tab["t_end"] - tab["t_start"]) if len(tab) else [],
+        "Fdom": tab.get("fdom", []), "FminVoc": tab.get("f_low", []),
+        "FmaxVoc": tab.get("f_high", []), "Fmin": bmin, "Fmax": bmax,
+        "Year": d["year"], "Second": d["second"], "Datetime": d["datetime"],
+        "Site": d["site"], "Path": str(path.resolve()), "SampleRate": fs,
+    }
+    if extra_cols:
+        data.update(extra_cols)
+    return pd.DataFrame(data)
+
+
 def segment_file(path, cfg: dict | None = None, name_format: NameFormat | None = None):
     """Steps 1-3 for one recording.
 
@@ -63,39 +86,59 @@ def segment_file(path, cfg: dict | None = None, name_format: NameFormat | None =
     nf = name_format or NameFormat()
     d = nf.parse(path.name)
     bmin, bmax = (band if band else (f[1], fs / 2))
-    out = pd.DataFrame({
-        "File": path.name, "Month": d["month"], "Day": d["day"], "Hour": d["hour"],
-        "Minute": d["minute"], "Start": tab.get("t_start", []), "End": tab.get("t_end", []),
-        "Length": (tab["t_end"] - tab["t_start"]) if len(tab) else [],
-        "Fdom": tab.get("fdom", []), "FminVoc": tab.get("f_low", []),
-        "FmaxVoc": tab.get("f_high", []), "Fmin": bmin, "Fmax": bmax,
-        "Year": d["year"], "Second": d["second"], "Datetime": d["datetime"],
-        "Site": d["site"], "Path": str(path.resolve()), "SampleRate": fs,
-    })
-    return out, X, dropped
+    return _build_segment_table(path, d, tab, fs, bmin, bmax), X, dropped
+
+
+def segment_file_collation(path, cfg: dict | None = None, name_format: NameFormat | None = None):
+    """Collation-based steps 1-3 for one recording (Flow I + Flow II, Linear + Logmelspec).
+
+    Returns ``(table, X, n_dropped)`` with the same columns as :func:`segment_file`
+    plus ``flow``, ``space``, ``rule_stage1``, and ``rule_stage2``.
+    """
+    cfg = cfg or load_config()
+    path = Path(path)
+    x, fs = load_audio(path, cfg["channel"])
+    events, P_cc_ii, S_cc_ii, f, t = detect_collated_events(x, fs, cfg, _seg_params(cfg))
+    band = cfg.get("band")
+    events = filter_band(events, band)
+    col = cfg["collation"]
+    max_bw = col.get("max_bandwidth")
+    if max_bw is not None and len(events):
+        events = events[(events["f_high"] - events["f_low"]) <= max_bw].reset_index(drop=True)
+
+    I_cc = P_cc_ii if col["feature_source"] == "psd" else S_cc_ii
+    S_feat = np.vstack((np.zeros((1, I_cc.shape[1])), 10.0 ** (I_cc / 20.0)))
+    ev_in = snap_boxes(events, t, f, col["enforce_min_size"]) if col["snap_to_grid"] else events[CORE_COLS].reset_index(drop=True)
+    tab, X, dropped = extract_features(S_feat, f, t, fs, ev_in, cfg["features"]["fdom_mode"])
+    pos = align_features(ev_in, tab)
+    kept = events.iloc[pos]
+    extra = {c: kept[c].to_numpy() for c in META_COLS}
+
+    nf = name_format or NameFormat()
+    d = nf.parse(path.name)
+    bmin, bmax = (band if band else (f[1], fs / 2))
+    return _build_segment_table(path, d, tab, fs, bmin, bmax, extra), X, dropped
 
 
 def _seg_job(args):
     """One file; an unreadable/corrupt file is reported instead of aborting
     the whole run (returns an empty table and the error message)."""
-    path, cfg, nf = args
+    fn, path, cfg, nf = args
     try:
-        tab, X, dr = segment_file(path, cfg, nf)
+        tab, X, dr = fn(path, cfg, nf)
         return tab, X, dr, None
     except Exception as e:  # noqa: BLE001
         return pd.DataFrame(), np.zeros((0, len(feature_names()))), 0, f"{type(e).__name__}: {e}"
 
 
-def segment_folder(audio_dir, cfg: dict | None = None, progress=None):
-    """Steps 1-3 for every recording of a folder (recursive). ``progress`` is
-    an optional callable ``progress(i, n, filename)``."""
+def _segment_folder(audio_dir, cfg: dict | None, progress, fn):
     cfg = cfg or load_config()
     files = list_audio(audio_dir)
     if not files:
         raise FileNotFoundError(f"no audio files found in {audio_dir}")
     fmt = cfg.get("filename_format", "auto")
     nf = guess_name_format([p.name for p in files]) if fmt == "auto" else NameFormat(fmt)
-    jobs = [(p, cfg, nf) for p in files]
+    jobs = [(fn, p, cfg, nf) for p in files]
     tabs, Xs, dropped, failed = [], [], 0, []
 
     def _collect(i, out):
@@ -126,14 +169,19 @@ def segment_folder(audio_dir, cfg: dict | None = None, progress=None):
     return table, X, dropped, nf
 
 
-def explore(audio_dir=None, config=None, results_dir=None, progress=None, **overrides) -> Results:
-    """Unsupervised exploration of a folder: segments -> features ->
-    min-max scaling -> LAMDA 3-pi -> cluster summary. Saves everything in a
-    new run folder and returns a :class:`~aureas.results.Results`."""
-    cfg = config if isinstance(config, dict) else load_config(config, **overrides)
-    if audio_dir is not None:
-        cfg["audio_dir"] = str(audio_dir)
-    table, X, dropped, nf = segment_folder(cfg["audio_dir"], cfg, progress)
+def segment_folder(audio_dir, cfg: dict | None = None, progress=None):
+    """Steps 1-3 for every recording of a folder (recursive). ``progress`` is
+    an optional callable ``progress(i, n, filename)``."""
+    return _segment_folder(audio_dir, cfg, progress, segment_file)
+
+
+def segment_folder_collation(audio_dir, cfg: dict | None = None, progress=None):
+    """Collation-based steps 1-3 for every recording of a folder (recursive)."""
+    return _segment_folder(audio_dir, cfg, progress, segment_file_collation)
+
+
+def _explore_from_segments(cfg: dict, table: pd.DataFrame, X: np.ndarray, dropped: int,
+                           nf: NameFormat, results_dir=None) -> Results:
     if len(X) == 0:
         raise RuntimeError("no vocalizations found")
 
@@ -163,6 +211,30 @@ def explore(audio_dir=None, config=None, results_dir=None, progress=None, **over
     res = Results(cfg, table, X, Z, G, protos, scaler, clusters, meta)
     res.save(results_dir or cfg["results_dir"])
     return res
+
+
+def explore(audio_dir=None, config=None, results_dir=None, progress=None, **overrides) -> Results:
+    """Unsupervised exploration of a folder: segments -> features ->
+    min-max scaling -> LAMDA 3-pi -> cluster summary. Saves everything in a
+    new run folder and returns a :class:`~aureas.results.Results`."""
+    cfg = config if isinstance(config, dict) else load_config(config, **overrides)
+    if audio_dir is not None:
+        cfg["audio_dir"] = str(audio_dir)
+    table, X, dropped, nf = segment_folder(cfg["audio_dir"], cfg, progress)
+    return _explore_from_segments(cfg, table, X, dropped, nf, results_dir)
+
+
+def explore_collation(audio_dir=None, config=None, results_dir=None, progress=None, **overrides) -> Results:
+    """Unsupervised exploration using Flow I + Flow II (Linear + Logmelspec) collation.
+
+    Produces the same :class:`~aureas.results.Results` structure as :func:`explore`,
+    preserving ``flow``, ``space``, ``rule_stage1``, and ``rule_stage2`` in ``segments``.
+    """
+    cfg = config if isinstance(config, dict) else load_config(config, **overrides)
+    if audio_dir is not None:
+        cfg["audio_dir"] = str(audio_dir)
+    table, X, dropped, nf = segment_folder_collation(cfg["audio_dir"], cfg, progress)
+    return _explore_from_segments(cfg, table, X, dropped, nf, results_dir)
 
 
 def search(audio_dir, library, species=None, allow_new=False, config=None,

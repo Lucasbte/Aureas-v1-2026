@@ -1,0 +1,96 @@
+import numpy as np
+import matplotlib.pyplot as plt
+from aureas.matlab_compat import spectrogram
+from aureas.denoising import power_to_db
+
+wav = files[4]
+data, rate = load_audio(wav, channel=1)
+print(f"{wav.name}: {len(data) / rate:.1f} s at {rate} Hz")
+
+common = dict(
+    y=data,
+    sr=rate,
+    n_fft=2048,
+    hop_length=512,
+    win_length=1024,
+    prop_decrease=1,
+    use_torch=False,
+)
+
+stationary = nr_orig.reduce_noise(
+    **common,
+    stationary=True,
+    n_std_thresh_stationary=1.5,
+)
+nonstationary = nr_orig.reduce_noise(
+    **common,
+    stationary=False,
+    thresh_n_mult_nonstationary=1,
+    sigmoid_slope_nonstationary=10,
+    time_constant_s=5,
+    freq_mask_smooth_hz=500,
+    time_mask_smooth_ms=50,
+)
+
+variants = (
+    ("Original", data),
+    ("Noisereduce stationary", stationary),
+    ("Noisereduce nonstationary", nonstationary),
+)
+
+images = []
+for label, audio in variants:
+    _, f, t, P = spectrogram(
+        audio, rate, nwin=1024, noverlap=512, nfft=2048
+    )
+
+    P = eliminar_lineas_verticales(P)
+
+    if label == "Original":
+        # Aureas input: dB-converted spectrogram before Aureas denoising.
+        pre_denoise = power_to_db(P)
+        lo, hi = np.nanmin(pre_denoise), np.nanmax(pre_denoise)
+        if np.isfinite(hi - lo) and hi != lo:
+            pre_denoise = (pre_denoise - lo) / (hi - lo)
+        else:
+            pre_denoise = np.zeros_like(pre_denoise, dtype=float)
+        images.append(("Original pre-Aureas denoising", pre_denoise))
+
+    I3 = aureas.denoise(P)
+
+    # Same per-image min-max normalization used by detect_events.
+    lo, hi = np.nanmin(I3), np.nanmax(I3)
+    if np.isfinite(hi - lo) and hi != lo:
+        normalized = (I3 - lo) / (hi - lo)
+    else:
+        normalized = np.zeros_like(I3, dtype=float)
+
+    images.append((f"{label} → Aureas denoising", normalized))
+
+fig, axes = plt.subplots(
+    len(images),
+    1,
+    figsize=(14, 14),
+    sharex=True,
+    sharey=True,
+    constrained_layout=True,
+)
+
+for ax, (label, image) in zip(axes, images):
+    plot = ax.imshow(
+        image,
+        origin="lower",
+        aspect="auto",
+        interpolation="nearest",
+        cmap="Blues",
+        vmin=0,
+        vmax=1,
+        extent=[t[0], t[-1], f[1] / 1000, f[-1] / 1000],
+    )
+    ax.set_title(f"{label} (per-image min-max)")
+    ax.set_ylabel("Frequency (kHz)")
+    ax.set_ylim(0, rate / 2000)
+
+axes[-1].set_xlabel("Time (s)")
+fig.colorbar(plot, ax=axes, label="Min-max normalized intensity [0, 1]")
+plt.show()
