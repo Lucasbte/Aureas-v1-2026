@@ -69,27 +69,28 @@ lib_path = Path(ARGS.library) if ARGS.library else res.path.parent / "sonotypes.
 SPEC_MODES = [
     "Raw (dB)",
     "Aureas denoise",
+    "NoiseReduce (NR_nS)",
     "Feature spectrogram (NR_nS > Aureas > CC)",
 ]
 
 
-@st.cache_data(max_entries=8, show_spinner=False)
-def _collation_feature_spec(path: str, channel: int, cfg_key: str):
-    """Compute and cache the Flow II feature spectrogram (NR_nS > Aureas > CC) for one recording."""
-    import json
+def _compute_feature_spec(x: np.ndarray, fs: float, cfg: dict, nr_only: bool = False):
+    """Run Flow II preprocessing (NR_nS, or NR_nS > Aureas > CC) on waveform x."""
     import noisereduce as nr_orig
 
-    cfg = json.loads(cfg_key)
     sp = cfg.get("spectrogram", DEFAULTS["spectrogram"])
     dn = cfg.get("denoising", DEFAULTS["denoising"])
     col = {**DEFAULTS["collation"], **cfg.get("collation", {})}
 
-    x, fs = load_audio(path, channel)
+    if len(x) < sp["nfft"]:
+        x = np.pad(x, (0, sp["nfft"] - len(x)))
     x_nr = nr_orig.reduce_noise(
         y=x, sr=fs, n_fft=sp["nfft"], hop_length=sp["nwin"] - sp["noverlap"],
         win_length=sp["nwin"], prop_decrease=1, use_torch=False, **col["nr_audio_kw"],
     )
     S_nr, f, t, P_nr = spectrogram(x_nr, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
+    if nr_only:
+        return 10 * np.log10(P_nr + 1e-20), f, t
     if col.get("feature_source", "psd") == "psd":
         I_db = denoise(P_nr, nwin=P_nr.shape[0] - 1, sigma=dn["gaussian_sigma"],
                        smooth_span=dn["mode_smooth_span"])
@@ -98,7 +99,18 @@ def _collation_feature_spec(path: str, channel: int, cfg_key: str):
         I_db = denoise(S_mag, nwin=S_mag.shape[0] - 1, sigma=dn["gaussian_sigma"],
                        smooth_span=dn["mode_smooth_span"])
     I_cc = remove_vertical_lines(I_db, **col["click_kw"])
-    return I_cc, f[1:], t, fs
+    return I_cc, f[1:], t
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def _collation_feature_spec(path: str, channel: int, cfg_key: str, nr_only: bool = False):
+    """Compute and cache the Flow II feature spectrogram for one recording."""
+    import json
+
+    cfg = json.loads(cfg_key)
+    x, fs = load_audio(path, channel)
+    img, f_rows, t = _compute_feature_spec(x, fs, cfg, nr_only=nr_only)
+    return img, f_rows, t, fs
 
 
 def _cfg_json() -> str:
@@ -111,10 +123,20 @@ def _cfg_json() -> str:
 
 
 def _spec_slice(path: str, a: float, b: float, lo_f: float, hi_f: float,
-                nwin_default: int, overlap_frac: float, spec_mode: str, channel: int):
+                nwin_default: int, overlap_frac: float, spec_mode: str, channel: int,
+                use_full_recording: bool = False):
     """Return (img, t_extent_0, t_extent_1, lo_f, hi_f, is_denoised) for [a, b] x [lo_f, hi_f]."""
-    if spec_mode == "Feature spectrogram (NR_nS > Aureas > CC)":
-        I_cc, f_rows, t_full, fs = _collation_feature_spec(path, channel, _cfg_json())
+    if spec_mode in ("NoiseReduce (NR_nS)", "Feature spectrogram (NR_nS > Aureas > CC)"):
+        import json
+
+        nr_only = spec_mode == "NoiseReduce (NR_nS)"
+        if use_full_recording:
+            img_full, f_rows, t_full, fs = _collation_feature_spec(path, channel, _cfg_json(), nr_only=nr_only)
+        else:
+            pad_a, pad_b = max(0.0, a - 1.5), b + 1.5
+            x, fs = load_audio(path, channel, pad_a, pad_b)
+            img_full, f_rows, t_local = _compute_feature_spec(x, fs, json.loads(_cfg_json()), nr_only=nr_only)
+            t_full = t_local + pad_a
         hi_f = min(hi_f, fs / 2)
         rows = (f_rows >= lo_f) & (f_rows <= hi_f)
         cols = (t_full >= a) & (t_full <= b)
@@ -127,7 +149,7 @@ def _spec_slice(path: str, a: float, b: float, lo_f: float, hi_f: float,
             half_win = sp["nwin"] / 2 / fs
             t_sel = t_full[cols]
             t0_ext, t1_ext = float(t_sel[0] - half_win), float(t_sel[-1] + half_win)
-        return I_cc[rows][:, cols], t0_ext, t1_ext, lo_f, hi_f, True
+        return img_full[rows][:, cols], t0_ext, t1_ext, lo_f, hi_f, (not nr_only)
 
     x, fs = load_audio(path, channel, a, b)
     nwin = nwin_default if fs <= 96000 else nwin_default * 2
@@ -156,7 +178,7 @@ def _spec_slice(path: str, a: float, b: float, lo_f: float, hi_f: float,
 
 def _spec_mode() -> str:
     mode = st.session_state.get("spec_mode", SPEC_MODES[0])
-    if mode == SPEC_MODES[2]:
+    if mode in SPEC_MODES[2:]:
         import importlib.util
         if importlib.util.find_spec("noisereduce") is None:
             return SPEC_MODES[1]
@@ -241,7 +263,7 @@ def recording_png(path: str, a: float, b: float, f0: float, f1: float, boxes: tu
     """Spectrogram of [a, b] s with one rectangle per segment.
     ``boxes`` = ((t0, t1, flo, fhi, colour, text, dashed), ...)"""
     img, _, _, f0, hi_f, is_den = _spec_slice(
-        path, a, b, f0, f1, 1024, 0.5, spec_mode, channel
+        path, a, b, f0, f1, 1024, 0.5, spec_mode, channel, use_full_recording=True
     )
     if is_den:
         vmin = 0.0
@@ -317,12 +339,20 @@ h[0].metric("Segments", f"{meta['n_segments']:,}")
 h[1].metric("Recordings", meta["n_files"])
 h[2].metric("Classes", len(res.clusters) - 1, help="without the NIC")
 h[3].metric("Mode", meta["mode"])
-default_spec = 2 if "flow" in seg.columns else 0
+_fsrc = res.config.get("collation", {}).get("feature_source", "psd")
+if "flow" not in seg.columns or _fsrc == "raw":
+    default_spec = 0
+elif _fsrc == "aureas_denoise":
+    default_spec = 1
+elif _fsrc in ("nr_raw", "noisereduce_raw"):
+    default_spec = 2
+else:
+    default_spec = 3
 spec_choice = h[4].selectbox(
     "Spectrogram view", SPEC_MODES, index=default_spec, key="spec_mode",
-    help="Raw dB, Aureas denoised, or Flow II feature spectrogram (NR_nS > Aureas > CC)",
+    help="Raw dB, Aureas denoised, NoiseReduce (NR_nS), or Flow II feature spectrogram (NR_nS > Aureas > CC)",
 )
-if spec_choice == SPEC_MODES[2]:
+if spec_choice in SPEC_MODES[2:]:
     import importlib.util
     if importlib.util.find_spec("noisereduce") is None:
         st.warning("`noisereduce` is not installed; falling back to Aureas denoise.")
@@ -412,7 +442,7 @@ with tab_c:
         st.markdown("#### Members")
         c1, c2, c3 = st.columns([2, 2, 3])
         order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Random"], key=f"ord_{sel}")
-        n_show = c2.select_slider("How many", [12, 24, 48, 96], value=24, key=f"n_{sel}")
+        n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536], value=96, key=f"n_{sel}")
         c3.caption("The number on each tile is its membership. Borderline members show where the "
                    "cluster's edges are; if they look like a different sound, the cluster is mixed.")
         mem = res.members(sel, "borderline" if order.startswith("Border") else "typical")
@@ -473,7 +503,7 @@ with tab_r:
         fs_rec = int(rs["SampleRate"].iloc[0]) if "SampleRate" in rs and len(rs) else 44100
         o1, o2 = st.columns(2)
         win = o1.slider("Time window (s)", 0.0, round(dur, 2),
-                        (0.0, round(min(dur, 30.0), 2)), step=0.5, key=f"win_{path}")
+                        (0.0, round(min(dur, 60.0), 2)), step=0.5, key=f"win_{path}")
         fr = o2.slider("Frequency (kHz)", 0.0, fs_rec / 2000, (0.0, fs_rec / 2000), step=0.5,
                        key=f"fr_{path}")
         present = sorted(rs["Class"].unique())

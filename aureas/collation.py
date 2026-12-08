@@ -10,6 +10,7 @@ collates them with Linear detections.
 from __future__ import annotations
 
 import logging
+from collections import deque
 
 import numpy as np
 import pandas as pd
@@ -23,7 +24,7 @@ from .segmentation import SegmentationParams, detect_events
 log = logging.getLogger("aureas")
 
 CORE_COLS = ["t_start", "t_end", "f_low", "f_high"]
-META_COLS = ["flow", "space", "rule_stage1", "rule_stage2"]
+META_COLS = ["flow", "space", "rule_stage0", "rule_stage1", "rule_stage2"]
 
 
 def _import_collation_deps():
@@ -227,11 +228,68 @@ def snap_outward(ev: pd.DataFrame, f_lin: np.ndarray, min_bins: int = 0) -> pd.D
     return ev
 
 
+def _overlap_components(O: np.ndarray):
+    """Connected components of the bipartite overlap graph O (shape nr x ns).
+    Yields (ref_indices, sec_indices) for each component with >= 2 nodes."""
+    nr, ns = O.shape
+    vis_r, vis_s = np.zeros(nr, bool), np.zeros(ns, bool)
+    for r0 in np.flatnonzero(O.any(axis=1)):
+        if vis_r[r0]:
+            continue
+        comp_r, comp_s = [], []
+        q = deque([(0, int(r0))])
+        vis_r[r0] = True
+        while q:
+            side, idx = q.popleft()
+            if side == 0:
+                comp_r.append(idx)
+                for j in np.flatnonzero(O[idx, :]):
+                    if not vis_s[j]:
+                        vis_s[j] = True
+                        q.append((1, int(j)))
+            else:
+                comp_s.append(idx)
+                for i in np.flatnonzero(O[:, idx]):
+                    if not vis_r[i]:
+                        vis_r[i] = True
+                        q.append((0, int(i)))
+        yield comp_r, comp_s
+
+
+def filter_featurable(ev: pd.DataFrame, f_grid: np.ndarray, t_grid: np.ndarray,
+                      max_bw: float | None = 16000.0,
+                      min_frames: int = 4, min_bins: int = 14) -> pd.DataFrame:
+    """Drop detections wider than max_bw or too small for LFCC on (f_grid, t_grid)."""
+    if len(ev) == 0:
+        return ev.reset_index(drop=True)
+    t0 = ev["t_start"].to_numpy(float)
+    t1 = ev["t_end"].to_numpy(float)
+    f0 = ev["f_low"].to_numpy(float)
+    f1 = ev["f_high"].to_numpy(float)
+    i0, i1 = _nearest(t_grid, t0), _nearest(t_grid, t1)
+    j0, j1 = _nearest(f_grid, f0), _nearest(f_grid, f1)
+    keep = (
+        (t1 > t0) & (f1 > f0)
+        & ((i1 - i0 + 1) >= min_frames)
+        & ((j1 - j0 + 1) >= min_bins)
+    )
+    if max_bw is not None:
+        keep &= (f1 - f0) <= max_bw
+    return ev.loc[keep].reset_index(drop=True)
+
+
 def collate(ev_ref: pd.DataFrame, ev_sec: pd.DataFrame, axis: str,
             ref_tag: str, sec_tag: str, rule_col: str,
             sec_density: np.ndarray | None = None, top_x: int | None = None,
-            prefer: str = "ref", overlap_min_frac: float = 0.0):
-    """Collate two detection tables by overlap and area/energy density."""
+            prefer: str = "ref", overlap_min_frac: float = 0.0,
+            keep_ref_no_overlap: bool = True):
+    """Collate two detection tables by overlap and area/energy density.
+
+    - Non-overlapping ref boxes are kept iff ``keep_ref_no_overlap=True``.
+    - Non-overlapping sec boxes are kept (``top_x=None``) or top-X by ``sec_density``.
+    - Overlapping components: size 2 (1v1) keeps the smaller box; size > 2 keeps
+      the bigger box(es) greedily by area.
+    """
     ev_ref, ev_sec = ev_ref.reset_index(drop=True), ev_sec.reset_index(drop=True)
     a, b = _boxes(ev_ref, axis), _boxes(ev_sec, axis)
     nr, ns = len(a), len(b)
@@ -240,21 +298,35 @@ def collate(ev_ref: pd.DataFrame, ev_sec: pd.DataFrame, axis: str,
     area_r = (a[:, 1] - a[:, 0]) * (a[:, 3] - a[:, 2]) if nr else np.zeros(0)
     area_s = (b[:, 1] - b[:, 0]) * (b[:, 3] - b[:, 2]) if ns else np.zeros(0)
     p_ref, p_sec = (0, 1) if prefer == "ref" else (1, 0)
-    nodes = sorted(
-        [(-area_r[i], p_ref, 0, i) for i in np.flatnonzero(ref_ov)]
-        + [(-area_s[j], p_sec, 1, j) for j in np.flatnonzero(sec_ov)]
-    )
-    won_r, won_s = np.zeros(nr, bool), np.zeros(ns, bool)
-    for _, _, side, i in nodes:
-        if side == 0:
-            won_r[i] = not (O[i, :] & won_s).any()
-        else:
-            won_s[i] = not (O[:, i] & won_r).any()
+
     rules_r = np.full(nr, "", dtype=object)
-    rules_r[~ref_ov] = f"{ref_tag} only (no overlap)"
-    rules_r[won_r] = f"{ref_tag} bigger (overlap)"
     rules_s = np.full(ns, "", dtype=object)
-    rules_s[won_s] = f"{sec_tag} bigger (overlap)"
+    if keep_ref_no_overlap:
+        rules_r[~ref_ov] = f"{ref_tag} only (no overlap)"
+
+    for comp_r, comp_s in _overlap_components(O):
+        if len(comp_r) + len(comp_s) == 2:
+            i, j = comp_r[0], comp_s[0]
+            if (area_r[i], p_ref) <= (area_s[j], p_sec):
+                rules_r[i] = f"{ref_tag} smaller (1v1 overlap)"
+            else:
+                rules_s[j] = f"{sec_tag} smaller (1v1 overlap)"
+        else:
+            nodes = sorted(
+                [(-area_r[i], p_ref, 0, i) for i in comp_r]
+                + [(-area_s[j], p_sec, 1, j) for j in comp_s]
+            )
+            won_r, won_s = np.zeros(nr, bool), np.zeros(ns, bool)
+            for _, _, side, idx in nodes:
+                if side == 0:
+                    if not (O[idx, :] & won_s).any():
+                        won_r[idx] = True
+                        rules_r[idx] = f"{ref_tag} bigger (multi overlap)"
+                else:
+                    if not (O[:, idx] & won_r).any():
+                        won_s[idx] = True
+                        rules_s[idx] = f"{sec_tag} bigger (multi overlap)"
+
     free = np.flatnonzero(~sec_ov)
     if top_x is None:
         rules_s[free] = f"{sec_tag} only (no overlap)"
@@ -329,21 +401,28 @@ def detect_collated_events(x: np.ndarray, fs: float, cfg: dict,
     ed_mode = col["energy_density_mode"]
     overlap_min_frac = col["overlap_min_frac"]
     top_x = col["top_x"]
+    max_bw = col.get("max_bandwidth")
+    min_frames = col.get("min_frames", 4)
+    min_bins = col.get("min_bins", 14)
 
     S, f, t, P = spectrogram(x, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
 
-    # Flow I: Aureas -> nr_custom (image, nonstationary) -> CC
+    # Flow I: Aureas -> nr_custom (image, nonstationary) -> CC ; also original Aureas-only
     S_db, P_db = _aureas_denoise(S, P, sigma, smooth_span)
     del S, P
+    ev_aur = filter_featurable(_core(detect_events(P_db, f, t, seg_params)),
+                               f, t, max_bw, min_frames, min_bins)
     S_nr = _noisereduce_denoised_db(S_db, fs, nr_custom, col["nr_img_kw"], nr_db_floor)
     P_nr = _noisereduce_denoised_db(P_db, fs, nr_custom, col["nr_img_kw"], nr_db_floor)
     del S_db, P_db
     S_cc, P_cc = remove_vertical_lines(S_nr, **click_kw), remove_vertical_lines(P_nr, **click_kw)
     del S_nr, P_nr
-    I_lin = _core(detect_events(P_cc, f, t, seg_params))
+    I_lin = filter_featurable(_core(detect_events(P_cc, f, t, seg_params)),
+                              f, t, max_bw, min_frames, min_bins)
     M_db, f_up = _logmel_image(P_cc, f, fs, librosa, sp["nfft"], n_mels, fmin, n_up, nr_db_floor, chunk_cols)
     del S_cc, P_cc
-    I_log = _core(detect_events(M_db, f_up, t, seg_params))
+    I_log = filter_featurable(_core(detect_events(M_db, f_up, t, seg_params)),
+                              f_up, t, max_bw, min_frames, min_bins)
     del M_db
 
     # Flow II: nr_orig (audio, nonstationary) -> Aureas -> CC
@@ -357,31 +436,44 @@ def detect_collated_events(x: np.ndarray, fs: float, cfg: dict,
     del S_nr, P_nr
     S_cc_ii, P_cc_ii = remove_vertical_lines(S_db, **click_kw), remove_vertical_lines(P_db, **click_kw)
     del S_db, P_db
-    II_lin = _core(detect_events(P_cc_ii, f, t, seg_params))
+    II_lin = filter_featurable(_core(detect_events(P_cc_ii, f, t, seg_params)),
+                               f, t, max_bw, min_frames, min_bins)
     ED_lin = energy_density(P_cc_ii, f, t, II_lin, mode=ed_mode)
     M_db, f_up = _logmel_image(P_cc_ii, f, fs, librosa, sp["nfft"], n_mels, fmin, n_up, nr_db_floor, chunk_cols)
-    II_log = _core(detect_events(M_db, f_up, t, seg_params))
+    II_log = filter_featurable(_core(detect_events(M_db, f_up, t, seg_params)),
+                               f_up, t, max_bw, min_frames, min_bins)
     ED_log = energy_density(M_db, f_up, t, II_log, mode=ed_mode)
     del M_db
 
-    # Stage 1: collate Flow I vs Flow II inside each space
-    k1, k2 = collate(
+    # Stage 0 (Linear): Aureas-only vs Flow I Linear (non-overlapping Aureas-only dropped)
+    s0_a, s0_1 = collate(
+        ev_aur.assign(flow="Aureas", energy_density=np.nan),
         I_lin.assign(flow="I", energy_density=np.nan),
-        II_lin.assign(flow="II", energy_density=ED_lin),
-        "lin", "I", "II", "rule_stage1",
+        "lin", "Aureas", "I", "rule_stage0",
+        top_x=None, overlap_min_frac=overlap_min_frac, keep_ref_no_overlap=False,
+    )
+    lin_0 = pd.concat([s0_a, s0_1], ignore_index=True)
+
+    # Stage 1: collate Stage-0 Linear vs Flow II Linear ; Flow I Logmelspec vs Flow II Logmelspec
+    k1, k2 = collate(
+        lin_0,
+        II_lin.assign(flow="II", energy_density=ED_lin, rule_stage0=""),
+        "lin", "Stage0", "II", "rule_stage1",
         sec_density=ED_lin, top_x=top_x["Linear"], overlap_min_frac=overlap_min_frac,
     )
     col_lin = pd.concat([k1, k2], ignore_index=True)
     k1, k2 = collate(
-        I_log.assign(flow="I", energy_density=np.nan),
-        II_log.assign(flow="II", energy_density=ED_log),
+        I_log.assign(flow="I", energy_density=np.nan, rule_stage0=""),
+        II_log.assign(flow="II", energy_density=ED_log, rule_stage0=""),
         "log", "I", "II", "rule_stage1",
         sec_density=ED_log, top_x=top_x["Logmelspec"], overlap_min_frac=overlap_min_frac,
     )
     col_log = pd.concat([k1, k2], ignore_index=True)
 
-    # Stage 2: snap collated logmel outward to linear, collate with collated linear
-    log_snap = snap_outward(col_log, f, col["min_linear_bins"]).assign(space="Logmelspec")
+    # Stage 2: snap collated logmel outward to linear, filter featurable, collate with collated linear
+    log_snap = filter_featurable(
+        snap_outward(col_log, f, col["min_linear_bins"]), f, t, max_bw, min_frames, min_bins
+    ).assign(space="Logmelspec")
     g1, g2 = collate(
         log_snap, col_lin.assign(space="Linear"), "lin",
         "Logmelspec", "Linear", "rule_stage2",

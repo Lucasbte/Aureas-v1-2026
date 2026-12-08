@@ -39,7 +39,9 @@ DEFAULTS: dict = {
         "nr_db_floor": 0.0,
         "chunk_cols": 4096,
         "max_bandwidth": 16000.0,
-        "feature_source": "psd",
+        "min_frames": 4,
+        "min_bins": 14,
+        "feature_source": "psd",          # "psd" | "stft" | "aureas_denoise" | "nr_raw" | "raw"
         "snap_to_grid": True,
         "enforce_min_size": False,
         "click_kw": {

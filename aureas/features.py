@@ -65,7 +65,8 @@ def dominant_frequency_legacy(seg_desc: np.ndarray, f_low: float, fs: float,
     default (``fdom_mode="legacy"``) so that Python and MATLAB give the same
     features, the same clusters and the same Fdom column."""
     s = np.abs(seg_desc)
-    s = (s - s.min()) / (s.max() - s.min())
+    denom = s.max() - s.min()
+    s = (s - s.min()) / denom if denom > 0 else np.zeros_like(s)
     idx = int(np.argmax(smooth(s.sum(axis=1), 5))) + 1
     u = n_rows_spec
     return ((f_low * u / (fs / 2)) + idx) / u * fs / 2

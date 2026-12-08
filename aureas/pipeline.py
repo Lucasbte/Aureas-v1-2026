@@ -106,8 +106,33 @@ def segment_file_collation(path, cfg: dict | None = None, name_format: NameForma
     if max_bw is not None and len(events):
         events = events[(events["f_high"] - events["f_low"]) <= max_bw].reset_index(drop=True)
 
-    I_cc = P_cc_ii if col["feature_source"] == "psd" else S_cc_ii
-    S_feat = np.vstack((np.zeros((1, I_cc.shape[1])), 10.0 ** (I_cc / 20.0)))
+    source = col["feature_source"]
+    if source == "psd":
+        I_cc = P_cc_ii
+        S_feat = np.vstack((np.zeros((1, I_cc.shape[1])), 10.0 ** (I_cc / 20.0)))
+    elif source == "stft":
+        I_cc = S_cc_ii
+        S_feat = np.vstack((np.zeros((1, I_cc.shape[1])), 10.0 ** (I_cc / 20.0)))
+    elif source == "aureas_denoise":
+        sp, dn = cfg["spectrogram"], cfg["denoising"]
+        _, _, _, P_orig = spectrogram(x, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
+        I_db = denoise(P_orig, sp["nwin"], dn["gaussian_sigma"], dn["mode_smooth_span"])
+        S_feat = np.vstack((np.zeros((1, I_db.shape[1])), 10.0 ** (I_db / 20.0)))
+    elif source == "nr_raw":
+        import noisereduce as nr_orig
+
+        sp = cfg["spectrogram"]
+        x_nr = nr_orig.reduce_noise(
+            y=x, sr=fs, n_fft=sp["nfft"], hop_length=sp["nwin"] - sp["noverlap"],
+            win_length=sp["nwin"], prop_decrease=1, use_torch=False, **col["nr_audio_kw"],
+        )
+        S_feat, _, _, _ = spectrogram(x_nr, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
+    elif source == "raw":
+        sp = cfg["spectrogram"]
+        S_feat, _, _, _ = spectrogram(x, fs, sp["nwin"], sp["noverlap"], sp["nfft"])
+    else:
+        raise ValueError(f"Unknown collation.feature_source: {source!r} "
+                         "(expected 'psd', 'stft', 'aureas_denoise', 'nr_raw', or 'raw')")
     ev_in = snap_boxes(events, t, f, col["enforce_min_size"]) if col["snap_to_grid"] else events[CORE_COLS].reset_index(drop=True)
     tab, X, dropped = extract_features(S_feat, f, t, fs, ev_in, cfg["features"]["fdom_mode"])
     pos = align_features(ev_in, tab)
