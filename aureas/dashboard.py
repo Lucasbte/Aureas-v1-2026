@@ -237,7 +237,7 @@ def context(r, ctx=1.5):
 
 
 def segment_detail(r, key):
-    st.image(context(r), use_container_width=True)
+    st.image(context(r), width="stretch")
     c1, c2 = st.columns([3, 2])
     with c1:
         pad = st.select_slider("Audio around the segment (s)", [0.0, 0.25, 0.5, 1.0, 2.0, 5.0],
@@ -376,9 +376,9 @@ with tab_c:
                 c1, c2 = st.columns([1, 1.6])
                 r = seg.loc[row.representative] if pd.notna(row.representative) else None
                 if r is not None:
-                    c1.image(thumb(r, 1.4, 0.9), use_container_width=True)
+                    c1.image(thumb(r, 1.4, 0.9), width="stretch")
                 if c2.button(label_of(row.Class),
-                             key=f"cl_{row.Class}", use_container_width=True,
+                             key=f"cl_{row.Class}", width="stretch",
                              type="primary" if row.Class == sel else "secondary"):
                     st.session_state["cls"] = row.Class
                     st.session_state.pop("member", None)
@@ -441,12 +441,14 @@ with tab_c:
 
         st.markdown("#### Members")
         c1, c2, c3 = st.columns([2, 2, 3])
-        order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Random"], key=f"ord_{sel}")
+        order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Dominant frequency", "Random"], key=f"ord_{sel}")
         n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536], value=96, key=f"n_{sel}")
         c3.caption("The number on each tile is its membership. Borderline members show where the "
                    "cluster's edges are; if they look like a different sound, the cluster is mixed.")
         mem = res.members(sel, "borderline" if order.startswith("Border") else "typical")
-        if order == "Random":
+        if order == "Dominant frequency":
+            mem = mem.sort_values("Fdom", ascending=True, kind="mergesort")
+        elif order == "Random":
             mem = mem.sample(frac=1, random_state=0)
         mem = mem.head(n_show)
         ncol = 6
@@ -454,10 +456,10 @@ with tab_c:
             cols = st.columns(ncol)
             for col, r in zip(cols, mem.iloc[i:i + ncol].itertuples()):
                 with col:
-                    st.image(thumb(r), use_container_width=True)
+                    st.image(thumb(r), width="stretch")
                     star = "★ " if r.IsRepresentative else ""
                     if st.button(f"{star}▶ {r.MembershipAssigned:.2f}", key=f"m_{sel}_{r.SegmentID}",
-                                 use_container_width=True):
+                                 width="stretch"):
                         st.session_state["member"] = int(r.SegmentID)
         if "member" in st.session_state:
             r = seg.loc[st.session_state["member"]]
@@ -488,9 +490,9 @@ with tab_r:
         st.session_state["rec_path"] = paths[(i + d) % len(paths)]
 
     c0, c1, c2 = st.columns([0.6, 6, 0.6], vertical_alignment="bottom")
-    c0.button("◀", on_click=_step, args=(-1,), use_container_width=True, help="Previous recording")
+    c0.button("◀", on_click=_step, args=(-1,), width="stretch", help="Previous recording")
     c1.selectbox("Recording", paths, format_func=_fmt, key="rec_path")
-    c2.button("▶", on_click=_step, args=(1,), use_container_width=True, help="Next recording")
+    c2.button("▶", on_click=_step, args=(1,), width="stretch", help="Next recording")
     path = st.session_state["rec_path"]
     rs = seg[seg["Path"] == path].sort_values("Start")
 
@@ -525,7 +527,7 @@ with tab_r:
         with st.spinner("Drawing spectrogram…"):
             png = recording_png(path, float(win[0]), float(win[1]), fr[0] * 1000, fr[1] * 1000,
                                 boxes, show_text, res.config.get("channel", 1), _spec_mode())
-        st.image(png, use_container_width=True)
+        st.image(png, width="stretch")
 
         # legend: colour, class, segments in this window
         counts = vis["Class"].value_counts()
@@ -546,7 +548,7 @@ with tab_r:
         st.markdown(f"##### Segments in this window ({len(vis)})")
         cols = ["SegmentID", "Start", "End", "Fdom", "FminVoc", "FmaxVoc", "Class", "MembershipAssigned"]
         tv = vis[cols].assign(Name=vis["Class"].map(label_of))
-        ev = st.dataframe(tv, hide_index=True, use_container_width=True, height=260,
+        ev = st.dataframe(tv, hide_index=True, width="stretch", height=260,
                           on_select="rerun", selection_mode="single-row", key=f"rectable_{path}")
         if ev.selection.rows:
             r = seg.loc[int(tv.iloc[ev.selection.rows[0]]["SegmentID"])]
@@ -565,7 +567,7 @@ with tab_s:
         t = t[t["File"].isin(files)]
     t = t[t["MembershipAssigned"] >= mmin]
     show = [c for c in t.columns if c not in ("Path", "SampleRate", "Datetime")]
-    ev = st.dataframe(t[show], hide_index=True, use_container_width=True, height=420,
+    ev = st.dataframe(t[show], hide_index=True, width="stretch", height=420,
                       on_select="rerun", selection_mode="single-row", key="segtable")
     st.caption(f"{len(t):,} segments. Click a row to see and hear it.")
     if ev.selection.rows:
@@ -594,7 +596,7 @@ with tab_a:
             st.markdown("##### By site")
             pv = d.assign(Name=d["Class"].map(label_of)).pivot_table(
                 index="Site", columns="Name", values="SegmentID", aggfunc="count", fill_value=0)
-            st.dataframe(pv, use_container_width=True)
+            st.dataframe(pv, width="stretch")
 
 # ------------------------------------------------------------------ export
 with tab_e:
