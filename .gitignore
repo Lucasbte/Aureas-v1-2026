@@ -1,0 +1,3 @@
+# Sonotype library: personal data (keep only its README in the repository)
+sonotype_library/*
+!sonotype_library/README.md

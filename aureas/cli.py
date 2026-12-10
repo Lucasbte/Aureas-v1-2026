@@ -16,7 +16,6 @@ def _progress(i, n, name):
 
 def main(argv=None):
     from . import explore, load_config, search
-    from .library import Library
 
     p = argparse.ArgumentParser(prog="aureas", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -32,7 +31,9 @@ def main(argv=None):
 
     s = sub.add_parser("search", help="find saved sonotypes in new recordings")
     s.add_argument("audio_dir")
-    s.add_argument("library", help="library .json")
+    s.add_argument("library", nargs="?", default=None,
+                   help="sonotype library: a folder of saved classes or a .json "
+                        "(default: the sonotype_library folder of Aureas)")
     s.add_argument("-s", "--species", nargs="*", help="names (default: all)")
     s.add_argument("--allow-new", action="store_true", help="open new classes for unknown sounds")
     s.add_argument("-c", "--config")
@@ -43,8 +44,11 @@ def main(argv=None):
 
     d = sub.add_parser("dashboard", help="browse a run (clusters, segments, audio)")
     d.add_argument("run_dir")
-    d.add_argument("--library", help="library .json to save sonotypes into")
     d.add_argument("--port", type=int, default=8501)
+    d.add_argument("--audio-dir", help="folder with the recordings, when the run was made on "
+                                       "another computer or the audio moved (searched by file name)")
+    d.add_argument("--saved-classes", help="sonotype library folder (saved classes) "
+                                           "(default: the sonotype_library folder of Aureas)")
 
     x = sub.add_parser("export", help="(re)write the detailed CSVs of a saved run")
     x.add_argument("run_dir")
@@ -52,7 +56,8 @@ def main(argv=None):
                    help="skip Memberships.csv (memberships stay in arrays.npz)")
 
     lb = sub.add_parser("library", help="list the sonotypes of a library")
-    lb.add_argument("library")
+    lb.add_argument("library", nargs="?", default=None,
+                    help="folder of saved classes or .json (default: the sonotype_library folder)")
 
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -64,10 +69,19 @@ def main(argv=None):
         if a.jobs: over["n_jobs"] = a.jobs
         cfg = load_config(a.config, **over)
         out = a.results_dir or cfg["results_dir"]
+        folder = None
         if a.cmd == "explore":
             res = explore(a.audio_dir, cfg, out, progress=_progress)
         else:
-            res = search(a.audio_dir, a.library, a.species, a.allow_new, cfg, out, progress=_progress)
+            lib, folder = _library(a.library)
+            if not lib.species:
+                sys.exit(f"The sonotype library {lib.path} is empty: save classes in the dashboard first.")
+            try:
+                lib.select(a.species)
+            except KeyError as ex:
+                sys.exit(f"{ex.args[0]}. Available: {', '.join(lib.names)}")
+            print(f"Searching for: {', '.join(a.species or lib.names)} (library: {lib.path})")
+            res = search(a.audio_dir, lib, a.species, a.allow_new, cfg, out, progress=_progress)
         print(f"{res.meta['n_segments']} segments, {len(res.clusters) - 1} classes -> {res.path}")
         print(f"CSV: {res.path / res.meta['csv']}")
         if res.meta.get("failed_files"):
@@ -76,7 +90,7 @@ def main(argv=None):
             for f, err in res.meta["failed_files"][:20]:
                 print(f"  {f}: {err}")
         if not a.no_dashboard:
-            _dashboard(res.path, getattr(a, "library", None))
+            _dashboard(res.path, saved_classes=folder)
     elif a.cmd == "export":
         from .results import Results
         res = Results.load(a.run_dir)
@@ -85,19 +99,41 @@ def main(argv=None):
         res._write_meta()
         print(f"Detailed CSVs written in {res.path}")
     elif a.cmd == "dashboard":
-        _dashboard(a.run_dir, a.library, a.port)
+        _dashboard(a.run_dir, port=a.port, audio_dir=a.audio_dir, saved_classes=a.saved_classes)
     elif a.cmd == "library":
-        lib = Library.load(a.library)
+        lib, _ = _library(a.library)
+        print(f"{lib.path}")
         for sp in lib.species:
             print(f"{sp['name']:<30} {len(sp['components'])} component(s)  {sp.get('category', '')}")
 
 
-def _dashboard(run_dir, library=None, port=8501):
+def _library(path=None):
+    """(Library, saved-classes folder or None) from a folder of saved
+    classes (rebuilt so it is current), a .json library, or the default."""
+    from .library import Library
+    from .saved_classes import SavedClasses, default_folder
+
+    p = Path(path) if path else default_folder()
+    if p.suffix.lower() == ".json":
+        return Library.load(p), None
+    store = SavedClasses(p)
+    lib, problems = store.build_library()
+    for n, why in problems.items():
+        print(f"WARNING: saved class '{n}': {why}")
+    if lib.species:
+        store.folder.mkdir(parents=True, exist_ok=True)
+        lib.save(store.library_path)
+    return lib, store.folder
+
+
+def _dashboard(run_dir, port=8501, audio_dir=None, saved_classes=None):
     app = Path(__file__).with_name("dashboard.py")
     cmd = [sys.executable, "-m", "streamlit", "run", str(app), "--server.port", str(port),
            "--", "--run", str(run_dir)]
-    if library:
-        cmd += ["--library", str(library)]
+    if audio_dir:
+        cmd += ["--audio-dir", str(audio_dir)]
+    if saved_classes:
+        cmd += ["--saved-classes", str(saved_classes)]
     subprocess.run(cmd, check=False)
 
 

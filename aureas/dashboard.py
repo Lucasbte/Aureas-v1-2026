@@ -1,20 +1,31 @@
 """Aureas dashboard (Streamlit).
 
-    aureas dashboard <run folder> [--library sonotypes.json]
+    aureas dashboard <run folder> [--saved-classes FOLDER] [--audio-dir FOLDER]
 
 Tabs
 ----
 * **Clusters**: list of clusters with their representative element; for the
   selected cluster: summary numbers, the most representative segment
-  (spectrogram in context + audio), a label form, "save as sonotype", and a
-  grid of members sorted by membership (most typical or borderline first).
+  (spectrogram in context + audio) and a grid of members sorted by
+  membership, each with a tick box to add it to a saved class.
 * **Recordings**: one recording at a time (or a time window of it) with
   every segment boxed in the colour of its class; legend, audio and the
   recording's segments (click one to see and hear it).
 * **Segments**: the full table (same columns as the MATLAB Excel), filterable;
   click a row to see its spectrogram and hear it.
 * **Activity**: detections per hour of the day for the selected clusters.
+* **Saved classes**: the sonotype library - hand-cleaned classes kept in
+  one folder shared by all runs (``--saved-classes``, default the
+  ``sonotype_library`` folder of Aureas). Tick the members of a cluster in
+  **Clusters** and add them to a new or existing saved class (from this run
+  or any other); here you load a saved class, remove what does not belong,
+  see its segment table and temporal pattern, download it (or all saved
+  classes as a labelled training table) and copy the ``aureas search``
+  command that looks for it in new recordings.
 * **Export**: download the CSV (with your labels) and the cluster summary.
+
+``--audio-dir`` finds the recordings by file name in another folder, for runs
+made on another computer or when the audio moved.
 """
 from __future__ import annotations
 
@@ -34,10 +45,10 @@ from matplotlib.patches import Rectangle  # noqa: E402
 from aureas.collation import remove_vertical_lines  # noqa: E402
 from aureas.config import DEFAULTS  # noqa: E402
 from aureas.denoising import denoise  # noqa: E402
-from aureas.io import load_audio  # noqa: E402
-from aureas.library import Library  # noqa: E402
+from aureas.io import load_audio as _load_audio  # noqa: E402
 from aureas.matlab_compat import spectrogram  # noqa: E402
 from aureas.results import Results  # noqa: E402
+from aureas.saved_classes import SavedClasses, default_folder, file_name_of  # noqa: E402
 
 CATEGORIES = ["", "Bird", "Amphibian", "Insect", "Mammal", "Bat", "Primate", "Geophony",
               "Anthropophony", "Noise / artefact", "Unknown biophony"]
@@ -47,7 +58,8 @@ CATEGORIES = ["", "Bird", "Amphibian", "Insect", "Mammal", "Bat", "Primate", "Ge
 def _args():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
-    p.add_argument("--library", default=None)
+    p.add_argument("--audio-dir", default=None)
+    p.add_argument("--saved-classes", default=None)
     return p.parse_args(sys.argv[1:])
 
 
@@ -62,7 +74,35 @@ def load_results(run: str) -> Results:
 
 res = load_results(ARGS.run)
 seg = res.segments
-lib_path = Path(ARGS.library) if ARGS.library else res.path.parent / "sonotypes.json"
+store = SavedClasses(ARGS.saved_classes or default_folder(), search_dirs=[res.path.parent])
+
+AUDIO_EXT = {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".w64"}
+
+
+@st.cache_resource(show_spinner=False)
+def _audio_index(folders: tuple) -> dict:
+    """file name -> path for every recording under ``folders``."""
+    idx = {}
+    for d in folders:
+        d = Path(d)
+        if d.is_dir():
+            for f in d.rglob("*"):
+                if f.suffix.lower() in AUDIO_EXT:
+                    idx.setdefault(f.name, str(f))
+    return idx
+
+
+def resolve_audio(path: str) -> str:
+    """The recording itself if it exists, else a file with the same name in
+    ``--audio-dir`` (or the run's audio_dir)."""
+    if Path(path).exists():
+        return path
+    folders = tuple(str(d) for d in (ARGS.audio_dir, res.config.get("audio_dir")) if d)
+    return _audio_index(folders).get(file_name_of(path), path)
+
+
+def load_audio(path, *a, **k):
+    return _load_audio(resolve_audio(str(path)), *a, **k)
 
 
 # ------------------------------------------------------- spectrogram images
@@ -253,7 +293,7 @@ def segment_detail(r, key):
 @st.cache_data(show_spinner=False)
 def audio_duration(path: str) -> float:
     import soundfile as sf
-    return float(sf.info(path).duration)
+    return float(sf.info(resolve_audio(path)).duration)
 
 
 @st.cache_data(max_entries=200, show_spinner=False)
@@ -357,7 +397,8 @@ if spec_choice in SPEC_MODES[2:]:
     if importlib.util.find_spec("noisereduce") is None:
         st.warning("`noisereduce` is not installed; falling back to Aureas denoise.")
 
-tab_c, tab_r, tab_s, tab_a, tab_e = st.tabs(["Clusters", "Recordings", "Segments", "Activity", "Export"])
+tab_c, tab_r, tab_s, tab_a, tab_sc, tab_e = st.tabs(
+    ["Clusters", "Recordings", "Segments", "Activity", "Saved classes", "Export"])
 
 # ---------------------------------------------------------------- clusters
 with tab_c:
@@ -409,36 +450,6 @@ with tab_c:
         if pd.notna(row.representative):
             segment_detail(seg.loc[int(row.representative)], f"rep_{sel}")
 
-        with st.expander("Your label", expanded=True):
-            lab = res.labels
-            cur = lab[lab["Class"] == sel]
-            c1, c2 = st.columns([3, 1.4])
-            name = c1.text_input("Name", value=cur.iloc[0]["Label"] if len(cur) and isinstance(cur.iloc[0]["Label"], str) else "",
-                                 placeholder="e.g. Leucostethus jota call", key=f"name_{sel}")
-            prev_cat = cur.iloc[0]["Category"] if len(cur) and isinstance(cur.iloc[0]["Category"], str) else ""
-            cat = c2.selectbox("Category", CATEGORIES, index=CATEGORIES.index(prev_cat) if prev_cat in CATEGORIES else 0,
-                               key=f"cat_{sel}")
-            notes = st.text_area("Notes", value=cur.iloc[0]["Notes"] if len(cur) and isinstance(cur.iloc[0]["Notes"], str) else "",
-                                 placeholder="What you see and hear, how sure you are", key=f"notes_{sel}")
-            b1, b2 = st.columns(2)
-            if b1.button("Save label", key=f"save_{sel}"):
-                new = pd.concat([lab[lab["Class"] != sel],
-                                 pd.DataFrame([dict(Class=sel, Label=name, Category=cat, Notes=notes)])])
-                res.save_labels(new.sort_values("Class").reset_index(drop=True))
-                st.success("Saved. Give several clusters the same name to treat them as one sound type in the CSV.")
-            if meta["mode"] == "explore" and sel != 1:
-                if b2.button("Save cluster as sonotype in library", key=f"lib_{sel}"):
-                    if not name:
-                        st.warning("Give the cluster a name first.")
-                    else:
-                        try:
-                            lib = Library.load(lib_path)
-                            lib.add_from_results(res, name, cls=sel, category=cat, notes=notes, overwrite=True)
-                            lib.save(lib_path)
-                            st.success(f"Saved '{name}' in {lib_path}")
-                        except Exception as ex:  # noqa: BLE001
-                            st.error(str(ex))
-
         st.markdown("#### Members")
         c1, c2, c3 = st.columns([2, 2, 3])
         order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Dominant frequency", "Random"], key=f"ord_{sel}")
@@ -451,11 +462,27 @@ with tab_c:
         elif order == "Random":
             mem = mem.sample(frac=1, random_state=0)
         mem = mem.head(n_show)
+        shown = [int(i) for i in mem["SegmentID"]]
+        pick_key = lambda sid: f"pick_{sel}_{sid}"  # noqa: E731
+
+        def _pick(ids, value):
+            for sid in ids:
+                st.session_state[pick_key(sid)] = value
+
+        p1, p2, p3 = st.columns([1.3, 1.3, 4], vertical_alignment="center")
+        p1.button(f"Select all shown ({len(shown)})", on_click=_pick, args=(shown, True),
+                  key=f"pickall_{sel}", width="stretch")
+        p2.button("Clear selection", on_click=_pick, args=(shown, False),
+                  key=f"pickclr_{sel}", width="stretch")
+        p3.caption("Tick the segments that belong to the sound (or select all and untick the "
+                   "noisy ones), then add them to a saved class below.")
         ncol = 6
         for i in range(0, len(mem), ncol):
             cols = st.columns(ncol)
             for col, r in zip(cols, mem.iloc[i:i + ncol].itertuples()):
                 with col:
+                    st.checkbox(f"Segment {int(r.SegmentID)}", key=pick_key(int(r.SegmentID)),
+                                label_visibility="collapsed")
                     st.image(thumb(r), width="stretch")
                     star = "★ " if r.IsRepresentative else ""
                     if st.button(f"{star}▶ {r.MembershipAssigned:.2f}", key=f"m_{sel}_{r.SegmentID}",
@@ -466,6 +493,44 @@ with tab_c:
             if int(r.Class) == sel:
                 st.markdown(f"##### Segment {int(r.SegmentID)}")
                 segment_detail(r, f"mem_{sel}")
+
+        picked = [sid for sid in shown if st.session_state.get(pick_key(sid))]
+        st.markdown("#### Add the selection to a saved class")
+        NEW = "➕ New saved class"
+        existing = store.names()
+        guess = label_of(sel)
+        s1, s2, s3 = st.columns([2.2, 2.2, 1.4])
+        target = s1.selectbox("Saved class", [NEW] + existing,
+                              index=(existing.index(guess) + 1) if guess in existing else 0,
+                              key=f"sc_target_{sel}",
+                              help=f"Saved classes live in {store.folder} and are shared by every run")
+        if target == NEW:
+            sc_name = s2.text_input("Name", value="" if guess.startswith(("Class", "NIC")) else guess,
+                                    placeholder="e.g. Leucostethus jota call", key=f"sc_name_{sel}")
+            sc_cat = s3.selectbox("Category", CATEGORIES, key=f"sc_cat_{sel}")
+        else:
+            sc_name, sc_cat = target, None
+            info = store.info(target)
+            s2.caption(f"{info.get('n_segments', 0)} segments so far · "
+                       f"{info.get('category') or 'no category'}")
+        if st.button(f"Add {len(picked)} selected segment(s)", type="primary",
+                     disabled=not picked, key=f"sc_add_{sel}"):
+            if not sc_name.strip():
+                st.warning("Give the saved class a name first.")
+            elif target == NEW and sc_name.strip() in existing:
+                st.warning(f"'{sc_name}' already exists; choose it in the list to add to it.")
+            else:
+                try:
+                    added, dup = store.add(sc_name, res, picked, source_class=sel, category=sc_cat)
+                    msg = f"Added {added} segment(s) to '{sc_name.strip()}'"
+                    if dup:
+                        msg += f" ({dup} were already there)"
+                    st.success(msg + ". See them in the Saved classes tab.")
+                    _, probs = store.build_library([sc_name.strip()])
+                    if probs:
+                        st.warning(next(iter(probs.values())))
+                except Exception as ex:  # noqa: BLE001
+                    st.error(str(ex))
 
 
 # -------------------------------------------------------------- recordings
@@ -598,6 +663,219 @@ with tab_a:
                 index="Site", columns="Name", values="SegmentID", aggfunc="count", fill_value=0)
             st.dataframe(pv, width="stretch")
 
+# ----------------------------------------------------------- saved classes
+def safe_png(fn, *args):
+    """A spectrogram, or None when the recording cannot be found."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def hourly_and_daily(d: pd.DataFrame):
+    """Detections per hour of day and per date (from Datetime, else Hour)."""
+    dt = pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d else pd.Series(pd.NaT, index=d.index)
+    start = pd.to_numeric(d["Start"], errors="coerce").fillna(0)
+    when = dt + pd.to_timedelta(start, unit="s")
+    hour = when.dt.hour.where(when.notna(), d.get("Hour"))
+    per_hour = hour.dropna().astype(int).value_counts().reindex(range(24), fill_value=0)
+    per_day = when.dropna().dt.date.value_counts().sort_index()
+    return per_hour, per_day
+
+
+with tab_sc:
+    names = store.names()
+    if not names:
+        st.info("No saved classes yet. In **Clusters**, tick the segments that belong to a sound "
+                "and add them to a new saved class. Saved classes are kept in "
+                f"`{store.folder}` and are shared by every run, so you can keep adding segments "
+                "from other datasets.")
+    else:
+        left, right = st.columns([1, 3.2], gap="medium")
+        with left:
+            if st.session_state.get("sc_sel") not in names:
+                st.session_state["sc_sel"] = names[0]
+            summ = store.summary().set_index("Name")
+            box = st.container(height=720)
+            with box:
+                for n in names:
+                    r = summ.loc[n]
+                    if st.button(n, key=f"scb_{n}", width="stretch",
+                                 type="primary" if n == st.session_state["sc_sel"] else "secondary"):
+                        st.session_state["sc_sel"] = n
+                        st.session_state.pop("sc_member", None)
+                        st.rerun()
+                    st.caption(f"{r.Segments} segments · {r.Runs} run(s)"
+                               + (f" · {r.Category}" if r.Category else ""))
+            st.caption(f"Folder: `{store.folder}`")
+
+        with right:
+            name = st.session_state["sc_sel"]
+            info = store.info(name)
+            d = store.load(name)
+            st.markdown(f"## {name}")
+            if d.empty:
+                st.warning("This saved class is empty.")
+            m = st.columns(4)
+            kpi(m[0], "Segments", len(d), f"prototype from {info.get('n', len(d))} segments")
+            kpi(m[1], "Recordings", d["Path"].map(file_name_of).nunique() if len(d) else 0)
+            kpi(m[2], "Runs", d["SourceRun"].nunique() if len(d) else 0,
+                f"from {d['SourceClass'].nunique()} cluster(s)" if len(d) else "")
+            kpi(m[3], "Dominant frequency", fmt_hz(d["Fdom"].median()) if len(d) else "–",
+                f"typically {fmt_hz(d['Fdom'].quantile(.1))} – {fmt_hz(d['Fdom'].quantile(.9))}" if len(d) else "")
+
+            with st.expander("Category and notes"):
+                c1, c2 = st.columns([1.4, 3])
+                prev = info.get("category", "")
+                cat = c1.selectbox("Category", CATEGORIES,
+                                   index=CATEGORIES.index(prev) if prev in CATEGORIES else 0,
+                                   key=f"sccat_{name}")
+                notes = c2.text_area("Notes", value=info.get("notes", ""), key=f"scnotes_{name}")
+                b1, b2 = st.columns([1, 2])
+                if b1.button("Save", key=f"scinfo_{name}"):
+                    store.update_info(name, cat, notes)
+                    st.success("Saved.")
+                with b2.popover("Delete this saved class"):
+                    st.write(f"Delete **{name}** and its CSV from `{store.folder}`? This cannot be undone.")
+                    if st.button("Delete", type="primary", key=f"scdel_{name}"):
+                        store.delete(name)
+                        st.session_state.pop("sc_sel", None)
+                        st.rerun()
+
+            st.caption("To add more segments, open a cluster in **Clusters** (in this run or in a run of "
+                       "another dataset), tick them and choose this class.")
+            t_clean, t_table, t_time, t_search, t_exp = st.tabs(
+                ["Segments", "Table", "Temporal pattern", "Search new recordings", "Export"])
+
+            with t_clean:
+                if len(d):
+                    c1, c2, c3 = st.columns([2, 2, 3])
+                    order = c1.selectbox("Show", ["As added", "Membership (low first)", "Dominant frequency",
+                                                  "Recording and time"], key=f"scord_{name}")
+                    n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536], value=96,
+                                              key=f"scn_{name}")
+                    if order.startswith("Membership"):
+                        dv = d.sort_values("MembershipAssigned", kind="mergesort")
+                    elif order == "Dominant frequency":
+                        dv = d.sort_values("Fdom", kind="mergesort")
+                    elif order.startswith("Recording"):
+                        dv = d.sort_values(["File", "Start"], kind="mergesort")
+                    else:
+                        dv = d
+                    dv = dv.head(n_show)
+                    keys = dv["Key"].tolist()
+                    keep_key = lambda k: f"keep_{name}_{k}"  # noqa: E731
+                    for k in keys:
+                        st.session_state.setdefault(keep_key(k), True)
+
+                    def _keep(ks, value):
+                        for k in ks:
+                            st.session_state[keep_key(k)] = value
+
+                    drop = [k for k in keys if not st.session_state.get(keep_key(k), True)]
+                    p1, p2, p3 = st.columns([1.3, 1.6, 3.5], vertical_alignment="center")
+                    p1.button("Tick all shown", on_click=_keep, args=(keys, True), key=f"sckall_{name}",
+                              width="stretch")
+                    rm = p2.button(f"Remove {len(drop)} unticked", type="primary", disabled=not drop,
+                                   key=f"scrm_{name}", width="stretch")
+                    p3.caption("Untick what does not belong and remove it. Removed segments can be added "
+                               "again from their cluster.")
+                    if rm:
+                        n = store.remove_segments(name, drop)
+                        for k in drop:
+                            st.session_state.pop(keep_key(k), None)
+                        st.session_state.pop("sc_member", None)
+                        st.session_state["sc_msg"] = f"Removed {n} segment(s) from '{name}'."
+                        st.rerun()
+                    if "sc_msg" in st.session_state:
+                        st.success(st.session_state.pop("sc_msg"))
+                    missing = 0
+                    ncol = 6
+                    for i in range(0, len(dv), ncol):
+                        cols = st.columns(ncol)
+                        for col, (j, r) in zip(cols, dv.iloc[i:i + ncol].iterrows()):
+                            with col:
+                                st.checkbox(f"Keep {r.Key}", key=keep_key(r.Key),
+                                            label_visibility="collapsed")
+                                png = safe_png(thumb, r)
+                                if png is None:
+                                    missing += 1
+                                    st.caption(f"🔇 {r.File}\n{r.Start:.2f}–{r.End:.2f} s")
+                                else:
+                                    st.image(png, width="stretch")
+                                if st.button(f"▶ {r.MembershipAssigned:.2f}", key=f"scm_{name}_{r.Key}",
+                                             width="stretch", help=f"{r.File} · from {r.SourceRun}, "
+                                             f"cluster {r.SourceClass}"):
+                                    st.session_state["sc_member"] = r.Key
+                    if missing:
+                        st.warning(f"{missing} recording(s) not found on this computer. Start the dashboard "
+                                   "with `--audio-dir <folder with the recordings>` to see and hear them.")
+                    hit = d[d["Key"] == st.session_state.get("sc_member")]
+                    if len(hit):
+                        r = hit.iloc[0]
+                        st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                        try:
+                            segment_detail(r, f"sc_{name}")
+                        except Exception as ex:  # noqa: BLE001
+                            st.error(f"Cannot open the audio: {ex}")
+
+            with t_table:
+                if len(d):
+                    runs = sorted(d["SourceRun"].unique())
+                    pick = st.multiselect("Runs", runs, key=f"scruns_{name}") if len(runs) > 1 else []
+                    tv = d[d["SourceRun"].isin(pick)] if pick else d
+                    show = [c for c in tv.columns if not c.startswith("feat_") and c not in ("Key",)]
+                    st.dataframe(tv[show], hide_index=True, width="stretch", height=420)
+                    st.caption(f"{len(tv):,} segments. The raw features of each segment are kept "
+                               f"apart (`{store._files(name)[2].name}`) and go into the training table "
+                               "(Export).")
+
+            with t_time:
+                if len(d):
+                    per_hour, per_day = hourly_and_daily(d)
+                    st.markdown("##### Detections per hour of day")
+                    st.bar_chart(per_hour.rename("Detections"), x_label="Hour of day", y_label="Detections")
+                    if len(per_day) > 1:
+                        st.markdown("##### Detections per day")
+                        st.bar_chart(per_day.rename("Detections"), x_label="Date", y_label="Detections")
+                    if "Site" in d and d["Site"].nunique() > 1:
+                        st.markdown("##### By site")
+                        st.dataframe(d["Site"].value_counts().rename("Detections"), width="stretch")
+                    st.caption("Counts only the recordings where the class was saved; recordings without "
+                               "detections are not in the saved class.")
+
+            with t_search:
+                _, probs = store.build_library()
+                if name in probs:
+                    st.warning(probs[name])
+                default_lib = store.folder.resolve() == default_folder().resolve()
+                lib_arg = "" if default_lib else f' "{store.folder}"'
+                st.markdown("Look for this class (LAMDA with fixed prototypes, NIC for everything else, "
+                            "as `mLAMDA_fuzzy_3pi_apract.m`) in a folder of new recordings:")
+                st.code(f'aureas search "/path/to/new/recordings"{lib_arg} -s "{name}"', language="bash")
+                others = [n for n in names if n != name and n not in probs]
+                if others:
+                    st.markdown("Or several saved classes at once (without `-s`: all of them):")
+                    st.code(f'aureas search "/path/to/new/recordings"{lib_arg} -s '
+                            + " ".join(f'"{n}"' for n in [name] + others), language="bash")
+                st.caption("The search opens its own dashboard: the clusters are your saved classes and the "
+                           "NIC. Tick the correct detections and add them to the saved class to keep "
+                           f"improving it. The library file is `{store.library_path}`.")
+
+            with t_exp:
+                st.download_button(f"Download '{name}' (CSV)",
+                                   d.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{store._files(name)[0].name}", mime="text/csv",
+                                   key=f"scdl_{name}")
+                tr = store.training_table()
+                st.download_button(f"Download all saved classes as a training table ({len(tr):,} segments, "
+                                   f"{len(names)} classes)",
+                                   tr.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name="saved_classes_training.csv", mime="text/csv", key="scdl_all")
+                st.caption("The training table has a Label column (the saved class) and the raw features "
+                           "feat_* of every segment, for a supervised classifier. The files are also in "
+                           f"`{store.folder}`.")
+
 # ------------------------------------------------------------------ export
 with tab_e:
     st.markdown("The CSV has the same columns as the MATLAB Excel (File … Class, Membership), "
@@ -606,4 +884,4 @@ with tab_e:
     st.download_button("Download segments CSV", csv, file_name=meta["csv"], mime="text/csv")
     st.download_button("Download cluster summary", res.clusters.drop(columns=["stability", "cohesion"], errors="ignore").to_csv(index=False).encode(),
                        file_name="clusters.csv", mime="text/csv")
-    st.caption(f"Run folder: `{res.path}`  ·  Library: `{lib_path}`")
+    st.caption(f"Run folder: `{res.path}`  ·  Sonotype library: `{store.folder}`")
