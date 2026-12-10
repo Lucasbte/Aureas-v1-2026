@@ -17,31 +17,71 @@ or swap any stage:
 | 4. Min–max scaling to [0, 1] | `aureas.MinMaxScaler` |
 | 5. LAMDA 3π clustering | `aureas.LAMDA` |
 | Browse results, listen | `aureas dashboard` |
+| Save hand-cleaned classes (sonotype library) | dashboard › *Saved classes*, `aureas.saved_classes` |
+| Recognise saved classes in new recordings | `aureas search` |
+
+### Workflow
+
+1. **Explore** (unsupervised): `aureas explore` segments a folder of
+   recordings and groups the sounds with LAMDA; the dashboard opens.
+2. **Curate**: in the dashboard, open a cluster, tick the segments that are
+   the sound you want (or *Select all shown* and untick the noisy ones) and
+   add them to a **saved class** with a name ("Leucostethus jota call").
+   Segments of the same sound found in other clusters, or in runs of other
+   datasets, are added to the same saved class.
+3. **Recognise** (supervised): `aureas search` looks for your saved classes
+   in new recordings (LAMDA with fixed prototypes, as in the MATLAB app); its
+   dashboard lets you confirm detections and add them to the saved class, so
+   each class keeps improving.
+
+Saved classes also give a filtered segment table (temporal patterns) and a
+labelled training table (raw features) for supervised classifiers.
 
 ## Install
 
 ```bash
 git clone https://github.com/mariajguerrerom/Aureas-v1-2026.git
 cd Aureas-v1-2026
-conda create -n aureas python=3.11 -y      # or: python3 -m venv .venv && source .venv/bin/activate
+conda create -n aureas python=3.11 -y
 conda activate aureas
-python -m pip install -r requirements.txt  # pipeline + dashboard + notebooks + the package itself (editable)
+python -m pip install -r requirements.txt
 ```
 
-Python ≥ 3.9. `pip install -e .` installs only the package and its runtime
-dependencies.
+`requirements.txt` installs the pipeline, the dashboard, the notebooks and the
+package itself (editable). Without conda: `python3 -m venv .venv && source
+.venv/bin/activate`. Python ≥ 3.9. `pip install -e .` installs only the
+package and its runtime dependencies. Clone it outside folders synced by
+iCloud/OneDrive (e.g. in your home folder): they can move files away.
+
+Next time, only `conda activate aureas` is needed before using `aureas`.
 
 ## Use
 
+Explore a folder (all sub-folders are included); writes a run folder and
+opens the dashboard:
+
 ```bash
-# explore a folder (all sub-folders are included); writes a run folder and opens the dashboard
 aureas explore /path/to/recordings -o results -j 4
+```
 
-# reopen any run
+Reopen any run:
+
+```bash
 aureas dashboard results/2026-10-10_21-44-12_explore_recordings
+```
 
-# (re)write the detailed CSVs of a saved run
-aureas export results/2026-10-10_21-44-12_explore_recordings [--no-memberships]
+Look for your saved classes in new recordings (opens the search dashboard):
+
+```bash
+aureas search /path/to/new/recordings -s "Leucostethus jota" "Other class" -o results
+aureas library
+```
+
+`aureas library` lists the saved classes. (Re)write the detailed CSVs of a
+saved run:
+
+```bash
+aureas export results/2026-10-10_21-44-12_explore_recordings
 ```
 
 Or edit `config.yaml` and run `python run_pipeline.py`. From Python:
@@ -134,12 +174,11 @@ its header. Read them back as one table with
 
 * **Clusters**: each cluster with its representative element; for the selected
   cluster, confident members, closest cluster, frequency, recordings, the
-  representative element (spectrogram in context + audio), a label form, and
-  members sorted by membership (most typical or borderline first). Each member
-  has a tick box (*Select all shown* / *Clear selection*): tick the segments
-  that belong to the sound and add them to a new or existing **saved class**.
-  (The per-cluster label form and "save as sonotype" were replaced by saved
-  classes.)
+  representative element (spectrogram in context + audio), and members
+  sorted by membership (most typical or borderline first). Each member has a
+  tick box (*Select all shown* / *Clear selection*): tick the segments that
+  belong to the sound and, under *Add the selection to a saved class*, add
+  them to a new saved class (name, category) or to an existing one.
 * **Recordings**: one recording (or a time window) with every segment boxed in
   the colour of its class, legend, audio, and the recording's segments.
 * **Segments**: the full table with filters; click a row to see and hear it.
@@ -185,10 +224,15 @@ aureas search /path/to/new/recordings              # all saved classes
 aureas library                                     # list them
 ```
 
-LAMDA with the saved prototypes fixed and the NIC (as
-`mLAMDA_fuzzy_3pi_apract.m`): a segment goes to the class with the highest
-membership if its duration, bandwidth and Fdom are inside that class' trained
-range, otherwise to the next class or to the NIC. The search opens its own
+Without `-s` it looks for all saved classes. Copy the exact command from the
+dashboard: *Saved classes* › *Search new recordings*.
+
+LAMDA with the saved prototypes fixed and the NIC at 0.5 (as
+`mLAMDA_fuzzy_3pi_apract.m`; no new classes are created unless
+`--allow-new`). A segment goes to the class with the highest membership if it
+is inside that class' trained range (`Filtro2_Clases.m`: duration and
+bandwidth within median ± 1 sd, Fdom within median ± 1.5 sd), otherwise to the
+next class, or to the NIC. The search opens its own
 dashboard, where the clusters are the saved classes and the NIC; tick the
 correct detections and add them to the saved class to keep improving it.
 `aureas search` also accepts another library folder or a `.json` as second
