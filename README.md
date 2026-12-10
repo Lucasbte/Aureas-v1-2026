@@ -29,7 +29,7 @@ or swap any stage:
    add them to a **saved class** with a name ("Leucostethus jota call").
    Segments of the same sound found in other clusters, or in runs of other
    datasets, are added to the same saved class.
-3. **Recognise** (supervised): `aureas search` looks for your saved classes
+3. **Recognise**: `aureas search` looks for your saved classes
    in new recordings (LAMDA with fixed prototypes, as in the MATLAB app); its
    dashboard lets you confirm detections and add them to the saved class, so
    each class keeps improving.
