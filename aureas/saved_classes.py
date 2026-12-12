@@ -306,6 +306,71 @@ class SavedClasses:
         self.write_library()
         return n
 
+    def move_segments(self, source: str, target: str, keys,
+                      category: str | None = None, notes: str | None = None) -> tuple[int, int]:
+        """Move segments identified by ``keys`` from ``source`` to ``target``
+        (created if new), updating both prototypes and the sonotype library.
+        Returns (added_to_target, already_in_target)."""
+        target = target.strip()
+        if not target:
+            raise ValueError("the target saved class needs a name")
+        if target == source:
+            raise ValueError("target class must be different from the current class")
+        src_df = self.load(source)
+        src_feats = self.features(source)
+        src_info = self.info(source)
+        key_set = set(keys)
+        move_mask = src_df["Key"].isin(key_set)
+        moved_df = src_df[move_mask].copy()
+        if moved_df.empty:
+            return 0, 0
+
+        _, tj, _ = self._files(target)
+        if tj.exists():
+            tgt_info = self.info(target)
+            if tgt_info.get("name", target) != target:
+                raise ValueError(f"'{target}' clashes with the saved class '{tgt_info['name']}' (same file name)")
+            tgt_old = self.load(target)
+            tgt_feats = self.features(target)
+        else:
+            tgt_info = dict(name=target, category="", notes="", created=_now(), history=[],
+                            prototype=None, n=0, n_segments=0, feature_names=feature_names())
+            tgt_old = pd.DataFrame()
+            tgt_feats = pd.DataFrame()
+
+        dup = moved_df["Key"].isin(set(tgt_old["Key"])) if len(tgt_old) else pd.Series(False, index=moved_df.index)
+        to_add = moved_df[~dup].reset_index(drop=True)
+        to_add["SavedClass"] = target
+        if category is not None:
+            tgt_info["category"] = category
+        if notes is not None:
+            tgt_info["notes"] = notes
+        src_runs = src_info.get("runs", {})
+        for run in to_add["SourceRun"].dropna().unique():
+            if run in src_runs:
+                tgt_info.setdefault("runs", {})[run] = src_runs[run]
+
+        fcols = [c for c in src_feats.columns if c.startswith("feat_")]
+        if len(to_add):
+            add_feats = src_feats[src_feats["Key"].isin(set(to_add["Key"]))].copy()
+            proto, cnt = cumulative_mean(tgt_info.get("prototype"), int(tgt_info.get("n", 0)),
+                                         add_feats[fcols].to_numpy(float))
+            tgt_info["prototype"], tgt_info["n"] = proto.tolist(), int(cnt)
+            table = pd.concat([tgt_old, to_add], ignore_index=True) if len(tgt_old) else to_add
+            self._write_table(target, table)
+            self._write_features(target, pd.concat([tgt_feats, add_feats], ignore_index=True)
+                                 if len(tgt_feats) else add_feats)
+            tgt_info["n_segments"] = int(len(table))
+            tgt_info.setdefault("history", []).append(dict(
+                action="move_in", run=source, n=int(len(to_add)), at=_now()))
+        elif not tj.exists():
+            self._write_table(target, to_add)
+            self._write_features(target, src_feats.iloc[0:0].copy())
+        self._write_info(target, tgt_info)
+
+        self.remove_segments(source, list(moved_df["Key"]))
+        return int(len(to_add)), int(dup.sum())
+
     def update_info(self, name: str, category: str, notes: str) -> None:
         info = self.info(name)
         info.update(category=category, notes=notes)

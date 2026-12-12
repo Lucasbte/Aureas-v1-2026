@@ -48,7 +48,7 @@ from aureas.denoising import denoise  # noqa: E402
 from aureas.io import load_audio as _load_audio  # noqa: E402
 from aureas.matlab_compat import spectrogram  # noqa: E402
 from aureas.results import Results  # noqa: E402
-from aureas.saved_classes import SavedClasses, default_folder, file_name_of  # noqa: E402
+from aureas.saved_classes import SavedClasses, default_folder, file_name_of, segment_key  # noqa: E402
 
 CATEGORIES = ["", "Bird", "Amphibian", "Insect", "Mammal", "Bat", "Primate", "Geophony",
               "Anthropophony", "Noise / artefact", "Unknown biophony"]
@@ -453,7 +453,7 @@ with tab_c:
         st.markdown("#### Members")
         c1, c2, c3 = st.columns([2, 2, 3])
         order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Dominant frequency", "Random"], key=f"ord_{sel}")
-        n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536], value=96, key=f"n_{sel}")
+        n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536, "All"], value=96, key=f"n_{sel}")
         c3.caption("The number on each tile is its membership. Borderline members show where the "
                    "cluster's edges are; if they look like a different sound, the cluster is mixed.")
         mem = res.members(sel, "borderline" if order.startswith("Border") else "typical")
@@ -461,38 +461,144 @@ with tab_c:
             mem = mem.sort_values("Fdom", ascending=True, kind="mergesort")
         elif order == "Random":
             mem = mem.sample(frac=1, random_state=0)
-        mem = mem.head(n_show)
+        if n_show != "All":
+            mem = mem.head(n_show)
         shown = [int(i) for i in mem["SegmentID"]]
         pick_key = lambda sid: f"pick_{sel}_{sid}"  # noqa: E731
+        hist_key = f"pick_hist_{sel}"
 
         def _pick(ids, value):
             for sid in ids:
                 st.session_state[pick_key(sid)] = value
+            st.session_state[hist_key] = []
 
-        p1, p2, p3 = st.columns([1.3, 1.3, 4], vertical_alignment="center")
+        def _on_pick_change(sid):
+            hist = [x for x in st.session_state.get(hist_key, []) if x != sid]
+            hist.append(sid)
+            st.session_state[hist_key] = hist[-2:]
+
+        hist = st.session_state.get(hist_key, [])
+        can_range = len(hist) == 2 and hist[0] in shown and hist[1] in shown
+        if can_range:
+            i0, i1 = shown.index(hist[0]), shown.index(hist[1])
+            range_ids = shown[min(i0, i1):max(i0, i1) + 1]
+            range_val = bool(st.session_state.get(pick_key(hist[1]), True))
+            range_label = f"{'Select' if range_val else 'Deselect'} range ({len(range_ids)})"
+        else:
+            range_ids, range_val = [], True
+            range_label = "Select range"
+
+        p1, p2, p3, p4 = st.columns([1.3, 1.1, 1.3, 3.3], vertical_alignment="center")
         p1.button(f"Select all shown ({len(shown)})", on_click=_pick, args=(shown, True),
                   key=f"pickall_{sel}", width="stretch")
         p2.button("Clear selection", on_click=_pick, args=(shown, False),
                   key=f"pickclr_{sel}", width="stretch")
-        p3.caption("Tick the segments that belong to the sound (or select all and untick the "
-                   "noisy ones), then add them to a saved class below.")
+        p3.button(range_label, on_click=_pick, args=(range_ids, range_val),
+                  disabled=not can_range, key=f"pickrng_{sel}", width="stretch",
+                  help="Tick (or untick) two segments, then click here to apply to everything between them.")
+        p4.caption("Tick the segments that belong to the sound (or tick two and click Select range), "
+                   "then add them to a saved class below.")
+        saved_keys: dict[str, list[str]] = {}
+        for sc in store.names():
+            sc_df = store.load(sc)
+            if len(sc_df) and "Key" in sc_df.columns:
+                for k in sc_df["Key"].astype(str):
+                    saved_keys.setdefault(k, []).append(sc)
+        mem_keys = segment_key(mem).tolist() if len(mem) else []
+        key_by_sid = {sid: k for sid, k in zip(shown, mem_keys)}
+
+        def _select_member(sid):
+            st.session_state["member"] = sid
+            st.session_state.pop("quick_play", None)
+
+        def _quick_play(sid):
+            st.session_state["quick_play"] = sid
+            st.session_state["quick_play_auto"] = True
+
+        active_member = st.session_state.get("member")
+        quick_play_id = st.session_state.get("quick_play")
+        quick_play_auto = st.session_state.pop("quick_play_auto", False)
+        st.markdown(
+            """
+            <style>
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(12)) {
+                column-gap: 0 !important;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(12)) > :nth-child(2n):not(:last-child) {
+                padding-right: 0.5rem;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(12)) > :nth-child(2n+3) {
+                padding-left: 0.5rem;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(12)) > :nth-child(2n+1) button {
+                border-radius: 999px 0 0 999px !important;
+                border-right-width: 0 !important;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(12)) > :nth-child(2n) button {
+                border-radius: 0 999px 999px 0 !important;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(6)) [data-testid="stCheckbox"] label {
+                max-width: 100%;
+                overflow: hidden;
+            }
+            [data-testid="stHorizontalBlock"]:has(> :nth-child(6)) [data-testid="stCheckbox"] p {
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
         ncol = 6
         for i in range(0, len(mem), ncol):
+            row_df = mem.iloc[i:i + ncol]
+            row_keys = mem_keys[i:i + ncol]
+            row_ids = [int(x) for x in row_df["SegmentID"]]
             cols = st.columns(ncol)
-            for col, r in zip(cols, mem.iloc[i:i + ncol].itertuples()):
+            for col, r, seg_k in zip(cols, row_df.itertuples(), row_keys):
                 with col:
-                    st.checkbox(f"Segment {int(r.SegmentID)}", key=pick_key(int(r.SegmentID)),
-                                label_visibility="collapsed")
+                    sid = int(r.SegmentID)
+                    in_saved = seg_k in saved_keys
+                    if in_saved:
+                        cls_text = ", ".join(dict.fromkeys(saved_keys[seg_k]))
+                        cls_short = cls_text if len(cls_text) <= 18 else cls_text[:15] + "..."
+                        cb_label = f"**✱** {cls_short}"
+                    else:
+                        cb_label = f"Segment {sid}"
+                    st.checkbox(cb_label, key=pick_key(sid),
+                                on_change=_on_pick_change, args=(sid,),
+                                label_visibility="visible" if in_saved else "collapsed")
                     st.image(thumb(r), width="stretch")
-                    star = "★ " if r.IsRepresentative else ""
-                    if st.button(f"{star}▶ {r.MembershipAssigned:.2f}", key=f"m_{sel}_{r.SegmentID}",
-                                 width="stretch"):
-                        st.session_state["member"] = int(r.SegmentID)
-        if "member" in st.session_state:
-            r = seg.loc[st.session_state["member"]]
-            if int(r.Class) == sel:
-                st.markdown(f"##### Segment {int(r.SegmentID)}")
-                segment_detail(r, f"mem_{sel}")
+            bcols = st.columns([2.2, 1] * ncol, gap="small")
+            for j, r in enumerate(row_df.itertuples()):
+                sid = int(r.SegmentID)
+                star = "★ " if r.IsRepresentative else ""
+                bcols[2 * j].button(
+                    f"{star}⤢ {r.MembershipAssigned:.2f}", key=f"m_{sel}_{sid}",
+                    on_click=_select_member, args=(sid,),
+                    type="primary" if sid == active_member else "secondary",
+                    width="stretch",
+                )
+                bcols[2 * j + 1].button(
+                    "▶", key=f"qp_{sel}_{sid}",
+                    on_click=_quick_play, args=(sid,),
+                    type="primary" if sid == quick_play_id else "secondary",
+                    width="stretch", help="Quick play audio",
+                )
+            play_slot = st.empty()
+            if quick_play_id in row_ids:
+                qr = seg.loc[quick_play_id]
+                if int(qr.Class) == sel:
+                    qx, qfs = clip(qr.Path, qr.Start, qr.End, 0.5, res.config.get("channel", 1))
+                    play_slot.audio(qx, sample_rate=qfs, autoplay=quick_play_auto)
+            detail_slot = st.empty()
+            if active_member in row_ids:
+                r = seg.loc[active_member]
+                if int(r.Class) == sel:
+                    with detail_slot.container(border=True):
+                        st.markdown(f"##### Segment {int(r.SegmentID)}")
+                        segment_detail(r, f"mem_{sel}")
 
         picked = [sid for sid in shown if st.session_state.get(pick_key(sid))]
         st.markdown("#### Add the selection to a saved class")
@@ -513,6 +619,49 @@ with tab_c:
             info = store.info(target)
             s2.caption(f"{info.get('n_segments', 0)} segments so far · "
                        f"{info.get('category') or 'no category'}")
+        def _do_add(ids_to_add):
+            try:
+                added, dup = store.add(sc_name, res, ids_to_add, source_class=sel, category=sc_cat)
+                msg = f"Added {added} segment(s) to '{sc_name.strip()}'"
+                if dup:
+                    msg += f" ({dup} were already there)"
+                _, probs = store.build_library([sc_name.strip()])
+                warn = next(iter(probs.values())) if probs else None
+                st.session_state[f"sc_msg_{sel}"] = ("success", msg + ". See them in the Saved classes tab.", warn)
+            except Exception as ex:  # noqa: BLE001
+                st.session_state[f"sc_msg_{sel}"] = ("error", str(ex), None)
+
+        _dialog = getattr(st, "dialog", getattr(st, "experimental_dialog", None))
+        if _dialog is not None:
+            @_dialog("Segment(s) already in Saved classes")
+            def _confirm_add_dialog(all_ids, already_list):
+                already_set = {sid for sid, _ in already_list}
+                new_ids = [sid for sid in all_ids if sid not in already_set]
+                st.warning(
+                    f"{len(already_list)} of the {len(all_ids)} selected segment(s) "
+                    "are already in Saved classes:"
+                )
+                preview = "\n".join(
+                    f"- **Segment {sid}** (in {', '.join(dict.fromkeys(cls_list))})"
+                    for sid, cls_list in already_list[:15]
+                )
+                if len(already_list) > 15:
+                    preview += f"\n- *…and {len(already_list) - 15} more*"
+                st.markdown(preview)
+                b_cols = st.columns(3 if new_ids else 2)
+                idx = 0
+                if new_ids:
+                    if b_cols[idx].button(f"Add only new ({len(new_ids)})", type="primary", width="stretch"):
+                        _do_add(new_ids)
+                        st.rerun()
+                    idx += 1
+                if b_cols[idx].button(f"Add all anyway ({len(all_ids)})",
+                                      type="secondary" if new_ids else "primary", width="stretch"):
+                    _do_add(all_ids)
+                    st.rerun()
+                if b_cols[idx + 1].button("Cancel", width="stretch"):
+                    st.rerun()
+
         if st.button(f"Add {len(picked)} selected segment(s)", type="primary",
                      disabled=not picked, key=f"sc_add_{sel}"):
             if not sc_name.strip():
@@ -520,17 +669,23 @@ with tab_c:
             elif target == NEW and sc_name.strip() in existing:
                 st.warning(f"'{sc_name}' already exists; choose it in the list to add to it.")
             else:
-                try:
-                    added, dup = store.add(sc_name, res, picked, source_class=sel, category=sc_cat)
-                    msg = f"Added {added} segment(s) to '{sc_name.strip()}'"
-                    if dup:
-                        msg += f" ({dup} were already there)"
-                    st.success(msg + ". See them in the Saved classes tab.")
-                    _, probs = store.build_library([sc_name.strip()])
-                    if probs:
-                        st.warning(next(iter(probs.values())))
-                except Exception as ex:  # noqa: BLE001
-                    st.error(str(ex))
+                already = [
+                    (sid, saved_keys[key_by_sid[sid]])
+                    for sid in picked
+                    if key_by_sid.get(sid) in saved_keys
+                ]
+                if already and _dialog is not None:
+                    _confirm_add_dialog(picked, already)
+                else:
+                    _do_add(picked)
+                    st.rerun()
+
+        sc_feedback = st.session_state.pop(f"sc_msg_{sel}", None)
+        if sc_feedback:
+            kind, msg, warn = sc_feedback
+            getattr(st, kind)(msg)
+            if warn:
+                st.warning(warn)
 
 
 # -------------------------------------------------------------- recordings
@@ -700,12 +855,22 @@ with tab_sc:
             with box:
                 for n in names:
                     r = summ.loc[n]
-                    if st.button(n, key=f"scb_{n}", width="stretch",
+                    c1, c2 = st.columns([1, 1.6])
+                    sc_d = store.load(n)
+                    if len(sc_d):
+                        if "MembershipAssigned" in sc_d.columns and sc_d["MembershipAssigned"].notna().any():
+                            rep = sc_d.loc[sc_d["MembershipAssigned"].idxmax()]
+                        else:
+                            rep = sc_d.iloc[0]
+                        png = safe_png(thumb, rep, 1.4, 0.9)
+                        if png is not None:
+                            c1.image(png, width="stretch")
+                    if c2.button(n, key=f"scb_{n}", width="stretch",
                                  type="primary" if n == st.session_state["sc_sel"] else "secondary"):
                         st.session_state["sc_sel"] = n
                         st.session_state.pop("sc_member", None)
                         st.rerun()
-                    st.caption(f"{r.Segments} segments · {r.Runs} run(s)"
+                    c2.caption(f"{r.Segments} segments · {r.Runs} run(s)"
                                + (f" · {r.Category}" if r.Category else ""))
             st.caption(f"Folder: `{store.folder}`")
 
@@ -752,7 +917,7 @@ with tab_sc:
                     c1, c2, c3 = st.columns([2, 2, 3])
                     order = c1.selectbox("Show", ["As added", "Membership (low first)", "Dominant frequency",
                                                   "Recording and time"], key=f"scord_{name}")
-                    n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536], value=96,
+                    n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536, "All"], value=96,
                                               key=f"scn_{name}")
                     if order.startswith("Membership"):
                         dv = d.sort_values("MembershipAssigned", kind="mergesort")
@@ -762,28 +927,53 @@ with tab_sc:
                         dv = d.sort_values(["File", "Start"], kind="mergesort")
                     else:
                         dv = d
-                    dv = dv.head(n_show)
+                    if n_show != "All":
+                        dv = dv.head(n_show)
                     keys = dv["Key"].tolist()
                     keep_key = lambda k: f"keep_{name}_{k}"  # noqa: E731
+                    sc_hist_key = f"sc_hist_{name}"
                     for k in keys:
                         st.session_state.setdefault(keep_key(k), True)
 
                     def _keep(ks, value):
                         for k in ks:
                             st.session_state[keep_key(k)] = value
+                        st.session_state[sc_hist_key] = []
+
+                    def _on_keep_change(k):
+                        hist = [x for x in st.session_state.get(sc_hist_key, []) if x != k]
+                        hist.append(k)
+                        st.session_state[sc_hist_key] = hist[-2:]
+
+                    sc_hist = st.session_state.get(sc_hist_key, [])
+                    can_sc_range = len(sc_hist) == 2 and sc_hist[0] in keys and sc_hist[1] in keys
+                    if can_sc_range:
+                        i0, i1 = keys.index(sc_hist[0]), keys.index(sc_hist[1])
+                        sc_range_keys = keys[min(i0, i1):max(i0, i1) + 1]
+                        sc_range_val = bool(st.session_state.get(keep_key(sc_hist[1]), True))
+                        sc_range_label = f"{'Select' if sc_range_val else 'Deselect'} range ({len(sc_range_keys)})"
+                    else:
+                        sc_range_keys, sc_range_val = [], True
+                        sc_range_label = "Select range"
 
                     drop = [k for k in keys if not st.session_state.get(keep_key(k), True)]
-                    p1, p2, p3 = st.columns([1.3, 1.6, 3.5], vertical_alignment="center")
+                    p1, p2, p3, p4 = st.columns([1.1, 1.2, 1.3, 1.4], vertical_alignment="center")
                     p1.button("Tick all shown", on_click=_keep, args=(keys, True), key=f"sckall_{name}",
                               width="stretch")
-                    rm = p2.button(f"Remove {len(drop)} unticked", type="primary", disabled=not drop,
+                    p2.button("Untick all shown", on_click=_keep, args=(keys, False), key=f"scukall_{name}",
+                              width="stretch")
+                    p3.button(sc_range_label, on_click=_keep, args=(sc_range_keys, sc_range_val),
+                              disabled=not can_sc_range, key=f"scrng_{name}", width="stretch",
+                              help="Click two checkboxes, then click here to apply to everything between them.")
+                    rm = p4.button(f"Remove {len(drop)} unticked", type="primary", disabled=not drop,
                                    key=f"scrm_{name}", width="stretch")
-                    p3.caption("Untick what does not belong and remove it. Removed segments can be added "
-                               "again from their cluster.")
+                    st.caption("Untick segments (or untick two and click Deselect range) to remove them or "
+                               "move them to another saved class below.")
                     if rm:
                         n = store.remove_segments(name, drop)
                         for k in drop:
                             st.session_state.pop(keep_key(k), None)
+                        st.session_state.pop(sc_hist_key, None)
                         st.session_state.pop("sc_member", None)
                         st.session_state["sc_msg"] = f"Removed {n} segment(s) from '{name}'."
                         st.rerun()
@@ -796,6 +986,7 @@ with tab_sc:
                         for col, (j, r) in zip(cols, dv.iloc[i:i + ncol].iterrows()):
                             with col:
                                 st.checkbox(f"Keep {r.Key}", key=keep_key(r.Key),
+                                            on_change=_on_keep_change, args=(r.Key,),
                                             label_visibility="collapsed")
                                 png = safe_png(thumb, r)
                                 if png is None:
@@ -818,6 +1009,43 @@ with tab_sc:
                             segment_detail(r, f"sc_{name}")
                         except Exception as ex:  # noqa: BLE001
                             st.error(f"Cannot open the audio: {ex}")
+
+                    st.markdown("#### Move unticked segments to another saved class")
+                    NEW_SC = "➕ New saved class"
+                    others = [n for n in names if n != name]
+                    m1, m2, m3 = st.columns([2.2, 2.2, 1.4])
+                    dest = m1.selectbox("Destination class", [NEW_SC] + others,
+                                        index=1 if others else 0,
+                                        key=f"sc_mv_target_{name}")
+                    if dest == NEW_SC:
+                        mv_name = m2.text_input("New class name", placeholder="e.g. Leucostethus jota call",
+                                                key=f"sc_mv_name_{name}")
+                        mv_cat = m3.selectbox("Category", CATEGORIES, key=f"sc_mv_cat_{name}")
+                    else:
+                        mv_name, mv_cat = dest, None
+                        dinfo = store.info(dest)
+                        m2.caption(f"{dinfo.get('n_segments', 0)} segments so far · "
+                                   f"{dinfo.get('category') or 'no category'}")
+                    if st.button(f"Move {len(drop)} unticked segment(s)", type="primary",
+                                 disabled=not drop, key=f"sc_mv_{name}"):
+                        if not mv_name.strip():
+                            st.warning("Give the destination saved class a name first.")
+                        elif dest == NEW_SC and mv_name.strip() in names:
+                            st.warning(f"'{mv_name.strip()}' already exists; choose it in the list to move into it.")
+                        else:
+                            try:
+                                added, dup = store.move_segments(name, mv_name, drop, category=mv_cat)
+                                for k in drop:
+                                    st.session_state.pop(keep_key(k), None)
+                                st.session_state.pop(sc_hist_key, None)
+                                st.session_state.pop("sc_member", None)
+                                msg = f"Moved {added} segment(s) from '{name}' to '{mv_name.strip()}'"
+                                if dup:
+                                    msg += f" ({dup} were already in '{mv_name.strip()}')"
+                                st.session_state["sc_msg"] = msg + "."
+                                st.rerun()
+                            except Exception as ex:  # noqa: BLE001
+                                st.error(str(ex))
 
             with t_table:
                 if len(d):

@@ -259,6 +259,13 @@ def explore_collation(audio_dir=None, config=None, results_dir=None, progress=No
     if audio_dir is not None:
         cfg["audio_dir"] = str(audio_dir)
     table, X, dropped, nf = segment_folder_collation(cfg["audio_dir"], cfg, progress)
+    if len(table):
+        # LAMDA processes entries sequentially, so sort events by descending Fdom first.
+        attrs = dict(table.attrs)
+        order = np.argsort(-table["Fdom"].to_numpy(dtype=float), kind="stable")
+        table = table.iloc[order].reset_index(drop=True)
+        table.attrs.update(attrs)
+        X = X[order]
     return _explore_from_segments(cfg, table, X, dropped, nf, results_dir)
 
 
