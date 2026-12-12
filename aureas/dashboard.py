@@ -889,8 +889,9 @@ with tab_sc:
             kpi(m[3], "Dominant frequency", fmt_hz(d["Fdom"].median()) if len(d) else "–",
                 f"typically {fmt_hz(d['Fdom'].quantile(.1))} – {fmt_hz(d['Fdom'].quantile(.9))}" if len(d) else "")
 
-            with st.expander("Category and notes"):
+            with st.expander("Name, category and notes"):
                 c1, c2 = st.columns([1.4, 3])
+                new_name = c1.text_input("Name", value=name, key=f"scname_{name}")
                 prev = info.get("category", "")
                 cat = c1.selectbox("Category", CATEGORIES,
                                    index=CATEGORIES.index(prev) if prev in CATEGORIES else 0,
@@ -898,8 +899,17 @@ with tab_sc:
                 notes = c2.text_area("Notes", value=info.get("notes", ""), key=f"scnotes_{name}")
                 b1, b2 = st.columns([1, 2])
                 if b1.button("Save", key=f"scinfo_{name}"):
-                    store.update_info(name, cat, notes)
-                    st.success("Saved.")
+                    try:
+                        target_name = store.rename(name, new_name) if new_name.strip() != name else name
+                        store.update_info(target_name, cat, notes)
+                        if target_name != name:
+                            st.session_state["sc_sel"] = target_name
+                            st.session_state.pop("sc_member", None)
+                            st.session_state.pop("sc_quick_play", None)
+                            st.rerun()
+                        st.success("Saved.")
+                    except Exception as ex:  # noqa: BLE001
+                        st.error(str(ex))
                 with b2.popover("Delete this saved class"):
                     st.write(f"Delete **{name}** and its CSV from `{store.folder}`? This cannot be undone.")
                     if st.button("Delete", type="primary", key=f"scdel_{name}"):
@@ -979,11 +989,24 @@ with tab_sc:
                         st.rerun()
                     if "sc_msg" in st.session_state:
                         st.success(st.session_state.pop("sc_msg"))
+                    def _select_sc_member(k):
+                        st.session_state["sc_member"] = k
+                        st.session_state.pop("sc_quick_play", None)
+
+                    def _sc_quick_play(k):
+                        st.session_state["sc_quick_play"] = k
+                        st.session_state["sc_quick_play_auto"] = True
+
+                    active_sc_member = st.session_state.get("sc_member")
+                    sc_quick_play_id = st.session_state.get("sc_quick_play")
+                    sc_quick_play_auto = st.session_state.pop("sc_quick_play_auto", False)
                     missing = 0
                     ncol = 6
                     for i in range(0, len(dv), ncol):
+                        row_dv = dv.iloc[i:i + ncol]
+                        row_keys = row_dv["Key"].tolist()
                         cols = st.columns(ncol)
-                        for col, (j, r) in zip(cols, dv.iloc[i:i + ncol].iterrows()):
+                        for col, (j, r) in zip(cols, row_dv.iterrows()):
                             with col:
                                 st.checkbox(f"Keep {r.Key}", key=keep_key(r.Key),
                                             on_change=_on_keep_change, args=(r.Key,),
@@ -994,21 +1017,41 @@ with tab_sc:
                                     st.caption(f"🔇 {r.File}\n{r.Start:.2f}–{r.End:.2f} s")
                                 else:
                                     st.image(png, width="stretch")
-                                if st.button(f"▶ {r.MembershipAssigned:.2f}", key=f"scm_{name}_{r.Key}",
-                                             width="stretch", help=f"{r.File} · from {r.SourceRun}, "
-                                             f"cluster {r.SourceClass}"):
-                                    st.session_state["sc_member"] = r.Key
+                        bcols = st.columns([2.2, 1] * ncol, gap="small")
+                        for idx, (j, r) in enumerate(row_dv.iterrows()):
+                            bcols[2 * idx].button(
+                                f"⤢ {r.MembershipAssigned:.2f}", key=f"scm_{name}_{r.Key}",
+                                on_click=_select_sc_member, args=(r.Key,),
+                                type="primary" if r.Key == active_sc_member else "secondary",
+                                width="stretch",
+                                help=f"{r.File} · from {r.SourceRun}, cluster {r.SourceClass}",
+                            )
+                            bcols[2 * idx + 1].button(
+                                "▶", key=f"scqp_{name}_{r.Key}",
+                                on_click=_sc_quick_play, args=(r.Key,),
+                                type="primary" if r.Key == sc_quick_play_id else "secondary",
+                                width="stretch", help="Quick play audio",
+                            )
+                        play_slot = st.empty()
+                        if sc_quick_play_id in row_keys:
+                            qr = row_dv[row_dv["Key"] == sc_quick_play_id].iloc[0]
+                            try:
+                                qx, qfs = clip(qr.Path, qr.Start, qr.End, 0.5, res.config.get("channel", 1))
+                                play_slot.audio(qx, sample_rate=qfs, autoplay=sc_quick_play_auto)
+                            except Exception as ex:  # noqa: BLE001
+                                play_slot.error(f"Cannot open the audio: {ex}")
+                        detail_slot = st.empty()
+                        if active_sc_member in row_keys:
+                            r = row_dv[row_dv["Key"] == active_sc_member].iloc[0]
+                            with detail_slot.container(border=True):
+                                st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                                try:
+                                    segment_detail(r, f"sc_{name}")
+                                except Exception as ex:  # noqa: BLE001
+                                    st.error(f"Cannot open the audio: {ex}")
                     if missing:
                         st.warning(f"{missing} recording(s) not found on this computer. Start the dashboard "
                                    "with `--audio-dir <folder with the recordings>` to see and hear them.")
-                    hit = d[d["Key"] == st.session_state.get("sc_member")]
-                    if len(hit):
-                        r = hit.iloc[0]
-                        st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
-                        try:
-                            segment_detail(r, f"sc_{name}")
-                        except Exception as ex:  # noqa: BLE001
-                            st.error(f"Cannot open the audio: {ex}")
 
                     st.markdown("#### Move unticked segments to another saved class")
                     NEW_SC = "➕ New saved class"
@@ -1053,10 +1096,19 @@ with tab_sc:
                     pick = st.multiselect("Runs", runs, key=f"scruns_{name}") if len(runs) > 1 else []
                     tv = d[d["SourceRun"].isin(pick)] if pick else d
                     show = [c for c in tv.columns if not c.startswith("feat_") and c not in ("Key",)]
-                    st.dataframe(tv[show], hide_index=True, width="stretch", height=420)
-                    st.caption(f"{len(tv):,} segments. The raw features of each segment are kept "
-                               f"apart (`{store._files(name)[2].name}`) and go into the training table "
-                               "(Export).")
+                    ev = st.dataframe(tv[show], hide_index=True, width="stretch", height=420,
+                                      on_select="rerun", selection_mode="single-row",
+                                      key=f"sctable_{name}")
+                    st.caption(f"{len(tv):,} segments. Click a row to see and hear it. "
+                               f"The raw features of each segment are kept apart "
+                               f"(`{store._files(name)[2].name}`) and go into the training table (Export).")
+                    if ev.selection.rows:
+                        r = tv.iloc[ev.selection.rows[0]]
+                        st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                        try:
+                            segment_detail(r, f"sctable_{name}")
+                        except Exception as ex:  # noqa: BLE001
+                            st.error(f"Cannot open the audio: {ex}")
 
             with t_time:
                 if len(d):

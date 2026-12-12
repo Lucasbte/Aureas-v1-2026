@@ -377,6 +377,39 @@ class SavedClasses:
         self._write_info(name, info)
         self.write_library()
 
+    def rename(self, old_name: str, new_name: str) -> str:
+        """Rename a saved class (CSV, JSON, features NPZ, and sonotype library)."""
+        new_name = new_name.strip()
+        if not new_name:
+            raise ValueError("the saved class needs a name")
+        if new_name == old_name:
+            return new_name
+        old_csv, old_j, old_f = self._files(old_name)
+        new_csv, new_j, new_f = self._files(new_name)
+        if not old_j.exists():
+            raise FileNotFoundError(f"saved class '{old_name}' not found")
+        if new_j.exists() and new_j.resolve() != old_j.resolve():
+            raise ValueError(f"a saved class named '{new_name}' already exists")
+
+        info = self.info(old_name)
+        df = self.load(old_name)
+        info["name"] = new_name
+        info.setdefault("history", []).append(dict(
+            action="rename", old=old_name, new=new_name, at=_now()))
+        if len(df) and "SavedClass" in df.columns:
+            df["SavedClass"] = new_name
+
+        if old_csv.exists():
+            self._write_table(new_name, df)
+        if old_f.exists() and new_f.resolve() != old_f.resolve():
+            old_f.replace(new_f)
+        self._write_info(new_name, info)
+        if new_j.resolve() != old_j.resolve():
+            old_csv.unlink(missing_ok=True)
+            old_j.unlink(missing_ok=True)
+        self.write_library()
+        return new_name
+
     def delete(self, name: str) -> None:
         for f in self._files(name):
             f.unlink(missing_ok=True)
