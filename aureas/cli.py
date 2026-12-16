@@ -1,4 +1,4 @@
-"""Command line: ``aureas explore | search | dashboard | library``."""
+"""Command line: ``aureas explore | explore_collation | search | search_collation | dashboard | library``."""
 from __future__ import annotations
 
 import argparse
@@ -14,33 +14,57 @@ def _progress(i, n, name):
         print()
 
 
+def _add_common_options(parser):
+    parser.add_argument("-c", "--config", help="config.yaml")
+    parser.add_argument("-o", "--results-dir")
+    parser.add_argument("--band", nargs=2, type=float, metavar=("FMIN", "FMAX"))
+    parser.add_argument("--channel", type=int)
+    parser.add_argument("-j", "--jobs", type=int)
+    parser.add_argument("--feature-source",
+                        choices=["psd", "stft", "aureas_denoise", "nr_raw", "raw"],
+                        help="collation feature source (default: from config)")
+    parser.add_argument("--fdom-mode", choices=["legacy", "correct", "none", "null"],
+                        help="dominant frequency calculation mode ('none'/'null' for un-mirrored)")
+    parser.add_argument("--no-dashboard", action="store_true")
+
+
+def _add_search_args(parser):
+    parser.add_argument("library", nargs="?", default=None,
+                        help="sonotype library: a folder of saved classes or a .json "
+                             "(default: the sonotype_library folder of Aureas)")
+    parser.add_argument("-s", "--species", nargs="*", help="names (default: all)")
+    parser.add_argument("--allow-new", action="store_true", help="open new classes for unknown sounds")
+
+
 def main(argv=None):
-    from . import explore, load_config, search
+    from . import explore, explore_collation, load_config, search, search_collation
 
     p = argparse.ArgumentParser(prog="aureas", description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     e = sub.add_parser("explore", help="unsupervised clustering of a folder of recordings")
     e.add_argument("audio_dir")
-    e.add_argument("-c", "--config", help="config.yaml")
-    e.add_argument("-o", "--results-dir")
-    e.add_argument("--band", nargs=2, type=float, metavar=("FMIN", "FMAX"))
-    e.add_argument("--channel", type=int)
-    e.add_argument("-j", "--jobs", type=int)
-    e.add_argument("--no-dashboard", action="store_true")
+    _add_common_options(e)
+    e.add_argument("--collation", action="store_true",
+                   help="use Flow I + Flow II collation segmentation (same as explore_collation)")
+
+    ec = sub.add_parser("explore_collation", aliases=["explore-collation"],
+                        help="unsupervised clustering using Flow I + Flow II collation segmentation")
+    ec.add_argument("audio_dir")
+    _add_common_options(ec)
 
     s = sub.add_parser("search", help="find saved sonotypes in new recordings")
     s.add_argument("audio_dir")
-    s.add_argument("library", nargs="?", default=None,
-                   help="sonotype library: a folder of saved classes or a .json "
-                        "(default: the sonotype_library folder of Aureas)")
-    s.add_argument("-s", "--species", nargs="*", help="names (default: all)")
-    s.add_argument("--allow-new", action="store_true", help="open new classes for unknown sounds")
-    s.add_argument("-c", "--config")
-    s.add_argument("-o", "--results-dir")
-    s.add_argument("--band", nargs=2, type=float, metavar=("FMIN", "FMAX"))
-    s.add_argument("-j", "--jobs", type=int)
-    s.add_argument("--no-dashboard", action="store_true")
+    _add_search_args(s)
+    _add_common_options(s)
+    s.add_argument("--collation", action="store_true",
+                   help="use Flow I + Flow II collation segmentation (same as search_collation)")
+
+    sc = sub.add_parser("search_collation", aliases=["search-collation"],
+                        help="find saved sonotypes in new recordings using collation segmentation")
+    sc.add_argument("audio_dir")
+    _add_search_args(sc)
+    _add_common_options(sc)
 
     d = sub.add_parser("dashboard", help="browse a run (clusters, segments, audio)")
     d.add_argument("run_dir")
@@ -62,16 +86,29 @@ def main(argv=None):
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    if a.cmd in ("explore", "search"):
+    is_explore = a.cmd in ("explore", "explore_collation", "explore-collation")
+    is_search = a.cmd in ("search", "search_collation", "search-collation")
+    use_collation = (getattr(a, "collation", False)
+                     or a.cmd in ("explore_collation", "explore-collation",
+                                  "search_collation", "search-collation"))
+
+    if is_explore or is_search:
         over = {}
         if a.band: over["band"] = list(a.band)
         if getattr(a, "channel", None): over["channel"] = a.channel
         if a.jobs: over["n_jobs"] = a.jobs
+        if getattr(a, "feature_source", None):
+            over.setdefault("collation", {})["feature_source"] = a.feature_source
+        if getattr(a, "fdom_mode", None) is not None:
+            over.setdefault("features", {})["fdom_mode"] = (
+                None if a.fdom_mode in ("none", "null") else a.fdom_mode
+            )
         cfg = load_config(a.config, **over)
         out = a.results_dir or cfg["results_dir"]
         folder = None
-        if a.cmd == "explore":
-            res = explore(a.audio_dir, cfg, out, progress=_progress)
+        if is_explore:
+            fn = explore_collation if use_collation else explore
+            res = fn(a.audio_dir, cfg, out, progress=_progress)
         else:
             lib, folder = _library(a.library)
             if not lib.species:
@@ -81,7 +118,8 @@ def main(argv=None):
             except KeyError as ex:
                 sys.exit(f"{ex.args[0]}. Available: {', '.join(lib.names)}")
             print(f"Searching for: {', '.join(a.species or lib.names)} (library: {lib.path})")
-            res = search(a.audio_dir, lib, a.species, a.allow_new, cfg, out, progress=_progress)
+            fn = search_collation if use_collation else search
+            res = fn(a.audio_dir, lib, a.species, a.allow_new, cfg, out, progress=_progress)
         print(f"{res.meta['n_segments']} segments, {len(res.clusters) - 1} classes -> {res.path}")
         print(f"CSV: {res.path / res.meta['csv']}")
         if res.meta.get("failed_files"):

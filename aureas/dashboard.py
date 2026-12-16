@@ -6,8 +6,9 @@ Tabs
 ----
 * **Clusters**: list of clusters with their representative element; for the
   selected cluster: summary numbers, the most representative segment
-  (spectrogram in context + audio) and a grid of members sorted by
-  membership, each with a tick box to add it to a saved class.
+  (spectrogram in context + audio) and a paged grid of members (sortable by
+  membership, dominant frequency or selection), each with a tick box to add
+  it to a saved class. Ticks are kept when you change page.
 * **Recordings**: one recording at a time (or a time window of it) with
   every segment boxed in the colour of its class; legend, audio and the
   recording's segments (click one to see and hear it).
@@ -371,6 +372,28 @@ def fmt_hz(v):
     return f"{v / 1000:.2f} kHz" if pd.notna(v) else "–"
 
 
+def safe_png(fn, *args):
+    """A spectrogram, or None when the recording cannot be found."""
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def saved_preview_row(sc_d: pd.DataFrame, sc_info: dict):
+    """Return (row, is_favorite) for a saved class's favorite or fallback segment."""
+    if sc_d.empty:
+        return None, False
+    fav_key = sc_info.get("favorite")
+    if fav_key and "Key" in sc_d.columns:
+        hit = sc_d[sc_d["Key"] == fav_key]
+        if len(hit):
+            return hit.iloc[0], True
+    if "MembershipAssigned" in sc_d.columns and sc_d["MembershipAssigned"].notna().any():
+        return sc_d.loc[sc_d["MembershipAssigned"].idxmax()], False
+    return sc_d.iloc[0], False
+
+
 # ------------------------------------------------------------------ header
 meta = res.meta
 st.markdown(f"### 🔊 Aureas · {Path(res.config.get('audio_dir') or '').name}")
@@ -397,34 +420,84 @@ if spec_choice in SPEC_MODES[2:]:
     if importlib.util.find_spec("noisereduce") is None:
         st.warning("`noisereduce` is not installed; falling back to Aureas denoise.")
 
+# Keep the top tab bar and the Clusters selection bar in view while scrolling.
+# The bars take their background by inheritance (every element between the page and a bar is told
+# to inherit it), so they match the page in any Streamlit theme, light, dark or custom.
+# --sticky-tabs-top / --sticky-bar-top: Streamlit header height, and header + tab bar height.
+_STICKY_CSS = """
+:root {
+    --sticky-tabs-top: 3.75rem;
+    --sticky-bar-top: 6.25rem;
+}
+[data-testid="stApp"] :is(:has([role="tablist"]), :has([class*="st-key-selbar_"])) {
+    background-color: inherit;
+}
+[data-testid="stTabs"]:not([role="tabpanel"] [data-testid="stTabs"]) > div > [role="tablist"] {
+    position: sticky;
+    top: var(--sticky-tabs-top);
+    z-index: 999;
+    background-color: inherit;
+}
+[data-testid="stLayoutWrapper"]:has(> [class*="st-key-selbar_"]),
+[class*="st-key-selbar_"]:not([data-testid="stLayoutWrapper"] > *) {
+    position: sticky;
+    top: var(--sticky-bar-top);
+    z-index: 998;
+    background-color: inherit;
+    padding-top: 0.35rem;
+    padding-bottom: 0.35rem;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.25);
+}
+"""
+# "Show cluster list" off: the list column is hidden and the panel takes the full width. This is
+# CSS on a layout that never changes (swapping st.columns for a plain container instead makes
+# Streamlit rebuild the whole panel and flash a half-laid-out page).
+_HIDE_LIST_CSS = """
+[data-testid="stHorizontalBlock"]:has(> div [class*="st-key-selbar_"]) > div:first-child {
+    display: none;
+}
+[data-testid="stHorizontalBlock"]:has(> div [class*="st-key-selbar_"]) > div:nth-child(2) {
+    flex: 1 1 100%;
+    width: 100%;
+}
+"""
+st.markdown("<style>" + _STICKY_CSS + ("" if st.session_state.get("cl_open", True) else _HIDE_LIST_CSS)
+            + "</style>", unsafe_allow_html=True)
 tab_c, tab_r, tab_s, tab_a, tab_sc, tab_e = st.tabs(
     ["Clusters", "Recordings", "Segments", "Activity", "Saved classes", "Export"])
 
 # ---------------------------------------------------------------- clusters
 with tab_c:
-    left, right = st.columns([1, 3.2], gap="medium")
-    cl = res.clusters.copy()
-    with left:
-        sort = st.selectbox("Sort clusters by", ["Size", "Class number", "Frequency"])
-        key = {"Size": ("n_segments", False), "Class number": ("Class", True),
-               "Frequency": ("fdom_median", True)}[sort]
-        cl = cl.sort_values(key[0], ascending=key[1])
-        options = cl["Class"].tolist()
-        sel = st.session_state.get("cls", options[0])
-        box = st.container(height=720)
-        with box:
-            for row in cl.itertuples():
-                c1, c2 = st.columns([1, 1.6])
-                r = seg.loc[row.representative] if pd.notna(row.representative) else None
-                if r is not None:
-                    c1.image(thumb(r, 1.4, 0.9), width="stretch")
-                if c2.button(label_of(row.Class),
-                             key=f"cl_{row.Class}", width="stretch",
-                             type="primary" if row.Class == sel else "secondary"):
-                    st.session_state["cls"] = row.Class
-                    st.session_state.pop("member", None)
-                    st.rerun()
-                c2.caption(f"{row.n_segments} segments")
+    show_list = st.toggle("Show cluster list", value=True, key="cl_open")
+    CL_SORTS = {"Size": ("n_segments", False), "Class number": ("Class", True),
+                "Frequency": ("fdom_median", True)}
+    # the sort choice is kept apart from its widget, which is not drawn while the list is hidden
+    sort = st.session_state.get("cl_sort_val", "Size")
+    left, right = st.columns([1, 3.2], gap="medium")  # same layout either way; see _HIDE_LIST_CSS
+    if show_list:
+        with left:
+            sort = st.selectbox("Sort clusters by", list(CL_SORTS), index=list(CL_SORTS).index(sort))
+            st.session_state["cl_sort_val"] = sort
+    key = CL_SORTS[sort]
+    cl = res.clusters.sort_values(key[0], ascending=key[1])
+    options = cl["Class"].tolist()
+    sel = st.session_state.get("cls", options[0])
+    if show_list:
+        with left:
+            box = st.container(height=720)
+            with box:
+                for row in cl.itertuples():
+                    c1, c2 = st.columns([1, 1.6])
+                    r = seg.loc[row.representative] if pd.notna(row.representative) else None
+                    if r is not None:
+                        c1.image(thumb(r, 1.4, 0.9), width="stretch")
+                    if c2.button(label_of(row.Class),
+                                 key=f"cl_{row.Class}", width="stretch",
+                                 type="primary" if row.Class == sel else "secondary"):
+                        st.session_state["cls"] = row.Class
+                        st.session_state.pop("member", None)
+                        st.rerun()
+                    c2.caption(f"{row.n_segments} segments  \n{fmt_hz(row.fdom_median)} dominant")
 
     with right:
         row = res.clusters.set_index("Class").loc[sel]
@@ -451,28 +524,120 @@ with tab_c:
             segment_detail(seg.loc[int(row.representative)], f"rep_{sel}")
 
         st.markdown("#### Members")
-        c1, c2, c3 = st.columns([2, 2, 3])
-        order = c1.selectbox("Show", ["Most typical first", "Borderline first", "Dominant frequency", "Random"], key=f"ord_{sel}")
-        n_show = c2.select_slider("How many", [12, 24, 48, 96, 192, 384, 768, 1536, "All"], value=96, key=f"n_{sel}")
-        c3.caption("The number on each tile is its membership. Borderline members show where the "
-                   "cluster's edges are; if they look like a different sound, the cluster is mixed.")
-        mem = res.members(sel, "borderline" if order.startswith("Border") else "typical")
-        if order == "Dominant frequency":
-            mem = mem.sort_values("Fdom", ascending=True, kind="mergesort")
-        elif order == "Random":
-            mem = mem.sample(frac=1, random_state=0)
-        if n_show != "All":
-            mem = mem.head(n_show)
-        shown = [int(i) for i in mem["SegmentID"]]
+        SORT_MEM, SORT_FDOM, SORT_SEL = "Membership", "Dominant frequency", "Selected/Deselected"
+        DIR_OPTS = {SORT_MEM: ["Descending", "Ascending"],
+                    SORT_FDOM: ["Ascending", "Descending"],
+                    SORT_SEL: ["Selected first", "Deselected first"]}
+        page_key = f"page_{sel}"
+        picked_key = f"picked_{sel}"  # selection kept across pages (checkbox state is not)
+        snap_key = f"selsnap_{sel}"
         pick_key = lambda sid: f"pick_{sel}_{sid}"  # noqa: E731
         hist_key = f"pick_hist_{sel}"
+        if picked_key not in st.session_state:
+            st.session_state[picked_key] = set()
+        picked_set = st.session_state[picked_key]
+
+        def _reset_view(c):
+            st.session_state[f"page_{c}"] = 1
+            st.session_state.pop(f"selsnap_{c}", None)
+
+        def _go(c, p):
+            st.session_state[f"page_{c}"] = p
+
+        def _jump(c, where):
+            st.session_state[f"page_{c}"] = st.session_state[f"pagebox_{where}_{c}"]
+
+        c1, c2, c3, c4 = st.columns([2, 2, 2, 3.2])
+        order = c1.selectbox("Sort by", [SORT_MEM, SORT_FDOM, SORT_SEL], key=f"sortby_{sel}",
+                             on_change=_reset_view, args=(sel,))
+        direction = c2.selectbox("Direction", DIR_OPTS[order], key=f"dir_{sel}_{order}",
+                                 on_change=_reset_view, args=(sel,))
+        per_page = c3.select_slider("Per page", [12, 24, 48, 96, 192, 384], value=96,
+                                    key=f"pp_{sel}", on_change=_reset_view, args=(sel,))
+        c4.caption("The number on each tile is its membership. Sort by membership, ascending, to see "
+                   "where the cluster's edges are; if those members look like a different sound, "
+                   "the cluster is mixed.")
+
+        ascending = direction == "Ascending"
+        if order == SORT_MEM:
+            mem_all = res.members(sel, "borderline" if ascending else "typical")
+            mem_all = mem_all.sort_values("MembershipAssigned", ascending=ascending, kind="mergesort")
+        elif order == SORT_FDOM:
+            mem_all = res.members(sel, "typical").sort_values("Fdom", ascending=ascending, kind="mergesort")
+        else:
+            # The order is held while you tick, so tiles do not jump around under the cursor;
+            # "Re-sort" applies the current selection.
+            snap = st.session_state.get(snap_key)
+            if snap is None:
+                snap = frozenset(picked_set)
+                st.session_state[snap_key] = snap
+            mem_all = res.members(sel, "typical")
+            flag = mem_all["SegmentID"].isin(list(snap))
+            mem_all = (mem_all.assign(_sel=flag.to_numpy())
+                              .sort_values("_sel", ascending=(direction == "Deselected first"), kind="mergesort")
+                              .drop(columns="_sel"))
+            r1, r2 = st.columns([1.3, 4.7], vertical_alignment="center")
+            r1.button("↻ Re-sort", on_click=_reset_view, args=(sel,), key=f"resort_{sel}", width="stretch",
+                      help="Move the segments you have ticked (or unticked) since the last sort.")
+            r2.caption("Order is held while you tick so the tiles stay put; click Re-sort to apply "
+                       "your latest selection.")
+
+        n_total = len(mem_all)
+        n_pages = max(1, -(-n_total // per_page))
+        page = min(max(int(st.session_state.get(page_key, 1)), 1), n_pages)
+        st.session_state[page_key] = page
+        for _w in ("top", "bottom"):  # the two Page boxes always show the current page
+            st.session_state[f"pagebox_{_w}_{sel}"] = page
+        p_start = (page - 1) * per_page
+        p_end = min(p_start + per_page, n_total)
+        mem = mem_all.iloc[p_start:p_end]
+        shown = [int(i) for i in mem["SegmentID"]]
+
+        def _pager(where):
+            span = f"{p_start + 1}–{p_end} of {n_total}" if n_total else "no members"
+            info = f"{span} · {len(picked_set)} selected"
+            if n_pages == 1:
+                st.caption(info)
+                return
+            g = st.columns([1, 1, 1.3, 1, 1, 3.4], vertical_alignment="bottom")
+            g[0].button("« First", on_click=_go, args=(sel, 1), disabled=page <= 1,
+                        key=f"pg_first_{where}_{sel}", width="stretch")
+            g[1].button("‹ Prev", on_click=_go, args=(sel, page - 1), disabled=page <= 1,
+                        key=f"pg_prev_{where}_{sel}", width="stretch")
+            g[2].number_input("Page", min_value=1, max_value=n_pages, step=1,
+                              key=f"pagebox_{where}_{sel}", on_change=_jump, args=(sel, where))
+            g[3].button("Next ›", on_click=_go, args=(sel, page + 1), disabled=page >= n_pages,
+                        key=f"pg_next_{where}_{sel}", width="stretch")
+            g[4].button("Last »", on_click=_go, args=(sel, n_pages), disabled=page >= n_pages,
+                        key=f"pg_last_{where}_{sel}", width="stretch")
+            g[5].caption(f"of {n_pages} pages · {info}")
+
+        _pager("top")
 
         def _pick(ids, value):
+            cur = set(st.session_state.get(picked_key, set()))
             for sid in ids:
                 st.session_state[pick_key(sid)] = value
+                if value:
+                    cur.add(sid)
+                else:
+                    cur.discard(sid)
+            st.session_state[picked_key] = cur
+            st.session_state[hist_key] = []
+
+        def _clear_all(ids):
+            st.session_state[picked_key] = set()
+            for sid in ids:
+                st.session_state[pick_key(sid)] = False
             st.session_state[hist_key] = []
 
         def _on_pick_change(sid):
+            cur = set(st.session_state.get(picked_key, set()))
+            if st.session_state.get(pick_key(sid)):
+                cur.add(sid)
+            else:
+                cur.discard(sid)
+            st.session_state[picked_key] = cur
             hist = [x for x in st.session_state.get(hist_key, []) if x != sid]
             hist.append(sid)
             st.session_state[hist_key] = hist[-2:]
@@ -488,16 +653,19 @@ with tab_c:
             range_ids, range_val = [], True
             range_label = "Select range"
 
-        p1, p2, p3, p4 = st.columns([1.3, 1.1, 1.3, 3.3], vertical_alignment="center")
-        p1.button(f"Select all shown ({len(shown)})", on_click=_pick, args=(shown, True),
-                  key=f"pickall_{sel}", width="stretch")
-        p2.button("Clear selection", on_click=_pick, args=(shown, False),
-                  key=f"pickclr_{sel}", width="stretch")
-        p3.button(range_label, on_click=_pick, args=(range_ids, range_val),
-                  disabled=not can_range, key=f"pickrng_{sel}", width="stretch",
-                  help="Tick (or untick) two segments, then click here to apply to everything between them.")
-        p4.caption("Tick the segments that belong to the sound (or tick two and click Select range), "
-                   "then add them to a saved class below.")
+        st.caption("Tick the segments that belong to the sound (or tick two and click Select range), "
+                   "then add them to a saved class below. Ticks are kept when you change page.")
+        with st.container(key=f"selbar_{sel}"):  # sticky, see the CSS above the tabs
+            p1, p2, p3, p4 = st.columns([1.4, 1.4, 1.3, 2.4], vertical_alignment="center")
+            p1.button(f"Select all on page ({len(shown)})", on_click=_pick, args=(shown, True),
+                      key=f"pickall_{sel}", width="stretch")
+            p2.button(f"Clear selection ({len(picked_set)})", on_click=_clear_all, args=(shown,),
+                      disabled=not picked_set, key=f"pickclr_{sel}", width="stretch",
+                      help="Clears the ticks on every page of this cluster.")
+            p3.button(range_label, on_click=_pick, args=(range_ids, range_val),
+                      disabled=not can_range, key=f"pickrng_{sel}", width="stretch",
+                      help="Tick (or untick) two segments on this page, then click here to apply to everything between them.")
+            p4.caption(f"{len(picked_set)} selected · page {page} of {n_pages}")
         saved_keys: dict[str, list[str]] = {}
         for sc in store.names():
             sc_df = store.load(sc)
@@ -505,7 +673,6 @@ with tab_c:
                 for k in sc_df["Key"].astype(str):
                     saved_keys.setdefault(k, []).append(sc)
         mem_keys = segment_key(mem).tolist() if len(mem) else []
-        key_by_sid = {sid: k for sid, k in zip(shown, mem_keys)}
 
         def _select_member(sid):
             st.session_state["member"] = sid
@@ -566,6 +733,8 @@ with tab_c:
                         cb_label = f"**✱** {cls_short}"
                     else:
                         cb_label = f"Segment {sid}"
+                    if pick_key(sid) not in st.session_state:
+                        st.session_state[pick_key(sid)] = sid in picked_set
                     st.checkbox(cb_label, key=pick_key(sid),
                                 on_change=_on_pick_change, args=(sid,),
                                 label_visibility="visible" if in_saved else "collapsed")
@@ -600,7 +769,8 @@ with tab_c:
                         st.markdown(f"##### Segment {int(r.SegmentID)}")
                         segment_detail(r, f"mem_{sel}")
 
-        picked = [sid for sid in shown if st.session_state.get(pick_key(sid))]
+        _pager("bottom")
+        picked = [int(i) for i in mem_all["SegmentID"] if int(i) in picked_set]
         st.markdown("#### Add the selection to a saved class")
         NEW = "➕ New saved class"
         existing = store.names()
@@ -619,6 +789,22 @@ with tab_c:
             info = store.info(target)
             s2.caption(f"{info.get('n_segments', 0)} segments so far · "
                        f"{info.get('category') or 'no category'}")
+            prev_row, is_fav = saved_preview_row(store.load(target), info)
+            if prev_row is not None:
+                with st.container(border=True):
+                    p_img, p_meta = st.columns([1.4, 3])
+                    p_png = safe_png(thumb, prev_row, 2.2, 1.3)
+                    if p_png is not None:
+                        p_img.image(p_png, width="stretch")
+                    p_meta.markdown(f"**{'★ Favorite' if is_fav else 'Preview'} of '{target}'**")
+                    p_meta.caption(f"{prev_row.File} · {prev_row.Start:.2f}–{prev_row.End:.2f} s · "
+                                   f"Fdom {prev_row.Fdom:,.0f} Hz")
+                    try:
+                        px, pfs = clip(prev_row.Path, prev_row.Start, prev_row.End, 0.5,
+                                       res.config.get("channel", 1))
+                        p_meta.audio(px, sample_rate=pfs)
+                    except Exception:  # noqa: BLE001
+                        p_meta.caption("🔇 Audio not found on this computer.")
         def _do_add(ids_to_add):
             try:
                 added, dup = store.add(sc_name, res, ids_to_add, source_class=sel, category=sc_cat)
@@ -669,6 +855,9 @@ with tab_c:
             elif target == NEW and sc_name.strip() in existing:
                 st.warning(f"'{sc_name}' already exists; choose it in the list to add to it.")
             else:
+                sel_rows = mem_all[mem_all["SegmentID"].isin(picked)]
+                key_by_sid = dict(zip([int(x) for x in sel_rows["SegmentID"]],
+                                      segment_key(sel_rows).tolist()))
                 already = [
                     (sid, saved_keys[key_by_sid[sid]])
                     for sid in picked
@@ -819,14 +1008,6 @@ with tab_a:
             st.dataframe(pv, width="stretch")
 
 # ----------------------------------------------------------- saved classes
-def safe_png(fn, *args):
-    """A spectrogram, or None when the recording cannot be found."""
-    try:
-        return fn(*args)
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def hourly_and_daily(d: pd.DataFrame):
     """Detections per hour of day and per date (from Datetime, else Hour)."""
     dt = pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d else pd.Series(pd.NaT, index=d.index)
@@ -856,12 +1037,8 @@ with tab_sc:
                 for n in names:
                     r = summ.loc[n]
                     c1, c2 = st.columns([1, 1.6])
-                    sc_d = store.load(n)
-                    if len(sc_d):
-                        if "MembershipAssigned" in sc_d.columns and sc_d["MembershipAssigned"].notna().any():
-                            rep = sc_d.loc[sc_d["MembershipAssigned"].idxmax()]
-                        else:
-                            rep = sc_d.iloc[0]
+                    rep, _ = saved_preview_row(store.load(n), store.info(n))
+                    if rep is not None:
                         png = safe_png(thumb, rep, 1.4, 0.9)
                         if png is not None:
                             c1.image(png, width="stretch")
@@ -1000,6 +1177,7 @@ with tab_sc:
                     active_sc_member = st.session_state.get("sc_member")
                     sc_quick_play_id = st.session_state.get("sc_quick_play")
                     sc_quick_play_auto = st.session_state.pop("sc_quick_play_auto", False)
+                    fav_key = info.get("favorite")
                     missing = 0
                     ncol = 6
                     for i in range(0, len(dv), ncol):
@@ -1008,9 +1186,10 @@ with tab_sc:
                         cols = st.columns(ncol)
                         for col, (j, r) in zip(cols, row_dv.iterrows()):
                             with col:
-                                st.checkbox(f"Keep {r.Key}", key=keep_key(r.Key),
+                                is_fav = r.Key == fav_key
+                                st.checkbox("**★**" if is_fav else f"Keep {r.Key}", key=keep_key(r.Key),
                                             on_change=_on_keep_change, args=(r.Key,),
-                                            label_visibility="collapsed")
+                                            label_visibility="visible" if is_fav else "collapsed")
                                 png = safe_png(thumb, r)
                                 if png is None:
                                     missing += 1
@@ -1044,7 +1223,15 @@ with tab_sc:
                         if active_sc_member in row_keys:
                             r = row_dv[row_dv["Key"] == active_sc_member].iloc[0]
                             with detail_slot.container(border=True):
-                                st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                                h1, h2 = st.columns([3, 1.4], vertical_alignment="center")
+                                h1.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                                is_fav = r.Key == fav_key
+                                if h2.button("★ Favorite (unset)" if is_fav else "☆ Set as favorite",
+                                             key=f"scfav_{name}_{r.Key}",
+                                             type="primary" if is_fav else "secondary",
+                                             width="stretch"):
+                                    store.set_favorite(name, None if is_fav else r.Key)
+                                    st.rerun()
                                 try:
                                     segment_detail(r, f"sc_{name}")
                                 except Exception as ex:  # noqa: BLE001
@@ -1104,7 +1291,15 @@ with tab_sc:
                                f"(`{store._files(name)[2].name}`) and go into the training table (Export).")
                     if ev.selection.rows:
                         r = tv.iloc[ev.selection.rows[0]]
-                        st.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                        h1, h2 = st.columns([3, 1.4], vertical_alignment="center")
+                        h1.markdown(f"##### {r.File} · {r.Start:.2f}–{r.End:.2f} s")
+                        is_fav = r.Key == info.get("favorite")
+                        if h2.button("★ Favorite (unset)" if is_fav else "☆ Set as favorite",
+                                     key=f"sctbl_fav_{name}_{r.Key}",
+                                     type="primary" if is_fav else "secondary",
+                                     width="stretch"):
+                            store.set_favorite(name, None if is_fav else r.Key)
+                            st.rerun()
                         try:
                             segment_detail(r, f"sctable_{name}")
                         except Exception as ex:  # noqa: BLE001

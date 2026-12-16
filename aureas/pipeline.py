@@ -269,26 +269,42 @@ def explore_collation(audio_dir=None, config=None, results_dir=None, progress=No
     return _explore_from_segments(cfg, table, X, dropped, nf, results_dir)
 
 
-def search(audio_dir, library, species=None, allow_new=False, config=None,
-           results_dir=None, progress=None, **overrides) -> Results:
-    """Look for saved sonotypes in new recordings (MATLAB ``Aureas`` > Search).
-
-    * Data are scaled with the union of the *training* ranges and clipped to
-      [0, 1], so a segment's result does not depend on the other files.
-    * A segment assigned to a species must also fall inside that species'
-      trained duration, bandwidth (median +- sd) and Fdom (+- 1.5 sd) ranges,
-      and within +- 2 sd of its mean Fdom; otherwise it goes to the next
-      class or to the NIC.
-    * ``allow_new=True`` lets LAMDA open new classes for unrecognised sounds
-      (the trained prototypes are kept fixed).
-    """
+def _resolve_library(library=None):
+    """Return a :class:`~aureas.library.Library` from a Library, a .json path,
+    a saved-classes folder, or the default ``sonotype_library`` folder."""
     from .library import Library
-    lib = library if isinstance(library, Library) else Library.load(library)
+    from .saved_classes import SavedClasses, default_folder
+
+    if isinstance(library, Library):
+        return library
+    p = Path(library) if library is not None else default_folder()
+    if p.suffix.lower() == ".json":
+        return Library.load(p)
+    store = SavedClasses(p)
+    lib, problems = store.build_library()
+    for name, why in problems.items():
+        log.warning("saved class '%s': %s", name, why)
+    if lib.species:
+        store.folder.mkdir(parents=True, exist_ok=True)
+        lib.save(store.library_path)
+    return lib
+
+
+def _prepare_search(audio_dir, library, species, config, **overrides):
     cfg = config if isinstance(config, dict) else load_config(config, **overrides)
-    cfg["audio_dir"] = str(audio_dir)
+    if audio_dir is not None:
+        cfg["audio_dir"] = str(audio_dir)
+    lib = _resolve_library(library)
     sel = lib.select(species)
     comps = [(sp, c) for sp in sel for c in sp["components"]]
-    table, X, dropped, nf = segment_folder(audio_dir, cfg, progress)
+    if not comps:
+        raise ValueError("the sonotype library has no components; save classes in the dashboard first")
+    return cfg, sel, comps
+
+
+def _search_from_segments(cfg: dict, sel: list, comps: list, allow_new: bool,
+                          table: pd.DataFrame, X: np.ndarray, dropped: int,
+                          nf: NameFormat, results_dir=None) -> Results:
     if len(X) == 0:
         raise RuntimeError("no vocalizations found")
 
@@ -342,6 +358,45 @@ def search(audio_dir, library, species=None, allow_new=False, config=None,
     res = Results(cfg, table, X, Z, Gs, P_all[: nP + 1], union, clusters, meta)
     res.save(results_dir or cfg["results_dir"])
     return res
+
+
+def search(audio_dir, library, species=None, allow_new=False, config=None,
+           results_dir=None, progress=None, **overrides) -> Results:
+    """Look for saved sonotypes in new recordings (MATLAB ``Aureas`` > Search).
+
+    * Data are scaled with the union of the *training* ranges and clipped to
+      [0, 1], so a segment's result does not depend on the other files.
+    * A segment assigned to a species must also fall inside that species'
+      trained duration, bandwidth (median +- sd) and Fdom (+- 1.5 sd) ranges,
+      and within +- 2 sd of its mean Fdom; otherwise it goes to the next
+      class or to the NIC.
+    * ``allow_new=True`` lets LAMDA open new classes for unrecognised sounds
+      (the trained prototypes are kept fixed).
+    """
+    cfg, sel, comps = _prepare_search(audio_dir, library, species, config, **overrides)
+    table, X, dropped, nf = segment_folder(cfg["audio_dir"], cfg, progress)
+    return _search_from_segments(cfg, sel, comps, allow_new, table, X, dropped, nf, results_dir)
+
+
+def search_collation(audio_dir=None, library=None, species=None, allow_new=False, config=None,
+                     results_dir=None, progress=None, **overrides) -> Results:
+    """Look for saved sonotypes in new recordings using Flow I + Flow II collation segmentation.
+
+    Uses the same segmentation and feature extraction process as :func:`explore_collation`
+    (preserving ``flow``, ``space``, ``rule_stage0``, ``rule_stage1``, and ``rule_stage2``
+    in ``segments``) and classifies segments against saved classes (a :class:`~aureas.library.Library`,
+    a ``.json`` library file, a saved-classes folder, or the default ``sonotype_library``).
+    """
+    cfg, sel, comps = _prepare_search(audio_dir, library, species, config, **overrides)
+    table, X, dropped, nf = segment_folder_collation(cfg["audio_dir"], cfg, progress)
+    if len(table):
+        # LAMDA processes entries sequentially, so sort events by descending Fdom first.
+        attrs = dict(table.attrs)
+        order = np.argsort(-table["Fdom"].to_numpy(dtype=float), kind="stable")
+        table = table.iloc[order].reset_index(drop=True)
+        table.attrs.update(attrs)
+        X = X[order]
+    return _search_from_segments(cfg, sel, comps, allow_new, table, X, dropped, nf, results_dir)
 
 
 STAT_KEYS = ["fmax_median", "fmin_median", "fdom_median", "length_median", "fmax_std",

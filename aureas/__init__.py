@@ -20,6 +20,7 @@ from .pipeline import (
     explore,
     explore_collation,
     search,
+    search_collation,
     segment_file,
     segment_file_collation,
     segment_folder,
@@ -31,5 +32,5 @@ from .segmentation import detect_events
 __version__ = "0.1.0"
 __all__ = ["DEFAULTS", "load_config", "denoise", "detect_events", "extract_features",
            "feature_names", "lfcc", "MinMaxScaler", "LAMDA", "representatives", "Library",
-           "explore", "explore_collation", "search", "segment_file", "segment_file_collation",
+           "explore", "explore_collation", "search", "search_collation", "segment_file", "segment_file_collation",
            "segment_folder", "segment_folder_collation", "Results"]

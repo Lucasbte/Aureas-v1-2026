@@ -301,6 +301,8 @@ class SavedClasses:
         self._write_table(name, df[~drop].reset_index(drop=True))
         self._write_features(name, feats[~gone].reset_index(drop=True))
         info["n_segments"] = int((~drop).sum())
+        if info.get("favorite") in set(keys):
+            info.pop("favorite", None)
         info.setdefault("history", []).append(dict(action="remove", run="", n=n, at=_now()))
         self._write_info(name, info)
         self.write_library()
@@ -376,6 +378,15 @@ class SavedClasses:
         info.update(category=category, notes=notes)
         self._write_info(name, info)
         self.write_library()
+
+    def set_favorite(self, name: str, key: str | None) -> None:
+        """Set or clear the favorite segment key for a saved class."""
+        info = self.info(name)
+        if key is None:
+            info.pop("favorite", None)
+        else:
+            info["favorite"] = str(key)
+        self._write_info(name, info)
 
     def rename(self, old_name: str, new_name: str) -> str:
         """Rename a saved class (CSV, JSON, features NPZ, and sonotype library)."""
