@@ -172,7 +172,18 @@ def _dashboard(run_dir, port=8501, audio_dir=None, saved_classes=None):
         cmd += ["--audio-dir", str(audio_dir)]
     if saved_classes:
         cmd += ["--saved-classes", str(saved_classes)]
-    subprocess.run(cmd, check=False)
+    process = subprocess.Popen(cmd)
+    try:
+        process.wait()
+    except KeyboardInterrupt:
+        print("\nStopping the Aureas dashboard...", flush=True)
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
 
 
 if __name__ == "__main__":
