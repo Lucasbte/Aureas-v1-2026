@@ -41,7 +41,6 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
-import streamlit.components.v1 as components  # noqa: E402
 from matplotlib.patches import Rectangle  # noqa: E402
 
 from aureas.collation import remove_vertical_lines  # noqa: E402
@@ -464,40 +463,6 @@ def _cached_saved_segments(folder: str, rev: int) -> pd.DataFrame:
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
-@st.cache_data(max_entries=8, show_spinner=False)
-def _saved_class_umap(folder: str, rev: int, name: str):
-    """Return 2D UMAP coordinates for a class's saved features and prototype."""
-    from sklearn.preprocessing import StandardScaler
-    from umap import UMAP
-
-    feats = store.features(name)
-    feature_cols = [column for column in feats.columns if column.startswith("feat_")]
-    if not feature_cols or len(feats) < 3:
-        return None, None
-    values = feats[feature_cols].to_numpy(dtype=float)
-    valid = np.isfinite(values).all(axis=1)
-    if valid.sum() < 3:
-        return None, None
-    valid_feats = feats.loc[valid].reset_index(drop=True)
-    values = values[valid]
-    scaler = StandardScaler()
-    scaled = scaler.fit_transform(values)
-    mapper = UMAP(n_components=2, n_neighbors=min(15, len(scaled) - 1),
-                  min_dist=0.15, metric="euclidean", random_state=42)
-    coordinates = mapper.fit_transform(scaled)
-    info = store.info(name)
-    prototype = info.get("prototype")
-    if prototype is None or len(prototype) != len(feature_cols):
-        prototype_xy = None
-    else:
-        prototype_xy = mapper.transform(scaler.transform(
-            np.asarray(prototype, dtype=float).reshape(1, -1)
-        ))[0]
-    points = pd.DataFrame({"Key": valid_feats["Key"].astype(str),
-                           "UMAP 1": coordinates[:, 0], "UMAP 2": coordinates[:, 1]})
-    return points, prototype_xy
-
-
 @st.cache_data(max_entries=16, show_spinner=False)
 def _saved_class_gads(folder: str, rev: int, name: str):
     """LAMDA 3-pi GAD of each saved segment to its class feature prototype."""
@@ -822,7 +787,7 @@ with st.container(key="nav_bar"):
         "Section", ["Clusters", "Recordings", "Segments", "Activity", "Saved classes", "Export"],
         horizontal=True, label_visibility="collapsed", key="nav_tabs",
     )
-components.html(
+st.iframe(
     """<script>
     (() => {
       try {
@@ -874,8 +839,9 @@ components.html(
       } catch (_) { /* Scroll memory is best-effort across Streamlit reruns. */ }
     })();
     </script>""",
+    width=1,
     height=1,
-    scrolling=False,
+    alt="Scroll position memory",
 )
 st.markdown("<style>" + _STICKY_CSS + "</style>", unsafe_allow_html=True)
 
@@ -1888,167 +1854,27 @@ elif active_tab == "Saved classes":
 
                 saved_tabs_key = f"saved_subtab_{name}"
                 saved_tabs_memory = f"_saved_subtab_memory_{name}"
+                saved_tab_names = ["Segments", "Table", "Temporal pattern",
+                                   "Search new recordings", "Export"]
                 if saved_tabs_key not in st.session_state:
-                    st.session_state[saved_tabs_key] = st.session_state.get(saved_tabs_memory, 0)
-                t_clean, t_table, t_time, t_umap, t_search, t_exp = st.tabs(
-                    ["Segments", "Table", "Temporal pattern", "Feature UMAP",
-                     "Search new recordings", "Export"],
+                    remembered_tab = st.session_state.get(saved_tabs_memory, "Segments")
+                    st.session_state[saved_tabs_key] = (
+                        remembered_tab if remembered_tab in saved_tab_names else "Segments"
+                    )
+                elif isinstance(st.session_state[saved_tabs_key], int):
+                    old_index = max(0, min(st.session_state[saved_tabs_key], len(saved_tab_names) - 1))
+                    st.session_state[saved_tabs_key] = saved_tab_names[old_index]
+                elif st.session_state[saved_tabs_key] not in saved_tab_names:
+                    st.session_state[saved_tabs_key] = "Segments"
+                t_clean, t_table, t_time, t_search, t_exp = st.tabs(
+                    saved_tab_names,
                     key=saved_tabs_key, on_change="rerun")
                 for tab_index, tab_view in enumerate(
-                    (t_clean, t_table, t_time, t_umap, t_search, t_exp)
+                    (t_clean, t_table, t_time, t_search, t_exp)
                 ):
                     if tab_view.open:
-                        st.session_state[saved_tabs_memory] = tab_index
+                        st.session_state[saved_tabs_memory] = saved_tab_names[tab_index]
                         break
-
-                if t_umap.open:
-                    with t_umap:
-                        st.markdown("Narrow either UMAP dimension to frame a group of points. Select framed "
-                                    "segments in the table to move them into another saved class. The star "
-                                    "marks this class's feature prototype.")
-                        umap_unavailable = False
-                        try:
-                            umap_points, prototype_xy = _saved_class_umap(
-                                str(store.folder), _store_rev(), name
-                            )
-                        except ImportError:
-                            umap_points, prototype_xy = None, None
-                            umap_unavailable = True
-                            st.error("UMAP requires the `umap-learn` package. Install the updated Aureas dependencies.")
-                        if umap_points is not None:
-                            umap_data = d[["Key", "SourceClass", "SourceRun", "File", "Start", "End",
-                                           "FminVoc", "FmaxVoc", "Fdom"]].copy()
-                            umap_data["Key"] = umap_data["Key"].astype(str)
-                            umap_data = umap_data.merge(umap_points, on="Key", how="inner")
-                            gad_by_key = _saved_class_gads(str(store.folder), _store_rev(), name)
-                            umap_data["GAD to prototype"] = umap_data["Key"].map(gad_by_key)
-                            def _padded_umap_bounds(values):
-                                low, high = float(values.min()), float(values.max())
-                                span = high - low
-                                pad = max(span * 0.06, abs(low) * 0.01, 0.05)
-                                return low - pad, high + pad
-
-                            x_values = umap_data["UMAP 1"].to_numpy()
-                            y_values = umap_data["UMAP 2"].to_numpy()
-                            if prototype_xy is not None:
-                                x_values = np.append(x_values, prototype_xy[0])
-                                y_values = np.append(y_values, prototype_xy[1])
-                            xlo, xhi = _padded_umap_bounds(x_values)
-                            ylo, yhi = _padded_umap_bounds(y_values)
-                            x_controls = st.columns(2)
-                            x_range = x_controls[0].slider(
-                                "UMAP 1 window", min_value=xlo, max_value=xhi, value=(xlo, xhi),
-                                key=f"umap_x_{name}_{_store_rev()}",
-                            )
-                            y_range = x_controls[1].slider(
-                                "UMAP 2 window", min_value=ylo, max_value=yhi, value=(ylo, yhi),
-                                key=f"umap_y_{name}_{_store_rev()}",
-                            )
-                            in_frame = umap_data[
-                                umap_data["UMAP 1"].between(*x_range)
-                                & umap_data["UMAP 2"].between(*y_range)
-                            ].reset_index(drop=True)
-                            prototype_in_frame = (
-                                prototype_xy is not None
-                                and x_range[0] <= prototype_xy[0] <= x_range[1]
-                                and y_range[0] <= prototype_xy[1] <= y_range[1]
-                            )
-                            if prototype_xy is not None and not prototype_in_frame:
-                                st.caption("The prototype is outside the current frame; widen the UMAP windows to see it.")
-                            fig_umap, ax_umap = plt.subplots(figsize=(9, 7))
-                            fig_umap.patch.set_alpha(0)
-                            ax_umap.set_facecolor("none")
-                            point_gad = pd.to_numeric(in_frame["GAD to prototype"], errors="coerce")
-                            if point_gad.notna().any():
-                                scatter = ax_umap.scatter(
-                                    in_frame["UMAP 1"], in_frame["UMAP 2"], c=point_gad,
-                                    cmap="viridis", vmin=0, vmax=1, s=42, alpha=0.86,
-                                    edgecolors="none",
-                                )
-                                colorbar = fig_umap.colorbar(scatter, ax=ax_umap, pad=0.03)
-                                colorbar.set_label("LAMDA GAD to prototype", color="#007C91")
-                                colorbar.ax.tick_params(colors="#007C91")
-                            else:
-                                ax_umap.scatter(
-                                    in_frame["UMAP 1"], in_frame["UMAP 2"], s=42,
-                                    color="#007C91", alpha=0.82, edgecolors="none",
-                                )
-                            if prototype_xy is not None:
-                                ax_umap.scatter(
-                                    [prototype_xy[0]], [prototype_xy[1]], marker="*", s=300,
-                                    color="#ff7f50", edgecolors="black", linewidths=0.8,
-                                    label="Saved class prototype", zorder=5,
-                                )
-                            ax_umap.set_xlim(x_range)
-                            ax_umap.set_ylim(y_range)
-                            ax_umap.set_xlabel("UMAP 1", color="#007C91")
-                            ax_umap.set_ylabel("UMAP 2", color="#007C91")
-                            ax_umap.tick_params(colors="#007C91")
-                            ax_umap.grid(color="#007C91", alpha=0.16)
-                            for spine in ax_umap.spines.values():
-                                spine.set_color("#007C91")
-                            ax_umap.legend(frameon=False, labelcolor="#007C91")
-                            fig_umap.tight_layout()
-                            umap_buffer = io.BytesIO()
-                            fig_umap.savefig(umap_buffer, format="png", transparent=True,
-                                             bbox_inches="tight", dpi=200)
-                            umap_buffer.seek(0)
-                            st.image(umap_buffer.getvalue(), width="stretch")
-                            plt.close(fig_umap)
-                            st.markdown(f"##### Points in frame ({len(in_frame)})")
-                            table_cols = ["Key", "File", "Start", "End", "FminVoc", "FmaxVoc", "Fdom",
-                                          "SourceRun", "SourceClass", "GAD to prototype", "UMAP 1", "UMAP 2"]
-                            selection_key = (f"sc_umap_rows_{name}_{_store_rev()}_"
-                                             f"{x_range[0]:.5f}_{x_range[1]:.5f}_"
-                                             f"{y_range[0]:.5f}_{y_range[1]:.5f}")
-                            event = st.dataframe(
-                                in_frame[table_cols].rename(
-                                    columns={"FminVoc": "Fmin", "FmaxVoc": "Fmax"}
-                                ), hide_index=True, width="stretch", height=300,
-                                on_select="rerun", selection_mode="multi-row", key=selection_key,
-                            )
-                            chosen = in_frame.iloc[event.selection.rows] if event.selection.rows else in_frame.iloc[0:0]
-                            st.caption(f"{len(chosen)} framed segment(s) selected.")
-                            destinations = [candidate for candidate in names if candidate != name]
-                            new_option = "➕ New saved class"
-                            target = st.selectbox(
-                                "Move selected segments to", [new_option] + destinations,
-                                key=f"umap_move_target_{name}",
-                            )
-                            if target == new_option:
-                                target_name = st.text_input(
-                                    "New saved class name", key=f"umap_move_name_{name}",
-                                    placeholder="e.g. Species repertoire variant",
-                                )
-                                target_category = st.selectbox(
-                                    "Category", CATEGORIES, key=f"umap_move_category_{name}",
-                                )
-                            else:
-                                target_name, target_category = target, None
-                            if st.button(
-                                f"Move {len(chosen)} selected segment(s)",
-                                key=f"umap_move_{name}", type="primary", disabled=chosen.empty,
-                            ):
-                                if not target_name.strip():
-                                    st.warning("Enter a name for the new saved class.")
-                                else:
-                                    try:
-                                        moved, duplicate = store.move_segments(
-                                            name, target_name.strip(), chosen["Key"].tolist(),
-                                            category=target_category,
-                                        )
-                                        _bump_store()
-                                        st.session_state["sc_msg"] = (
-                                            f"Moved {moved} segment(s) from '{name}' to '{target_name.strip()}'"
-                                            + (f" ({duplicate} already existed there)." if duplicate else ".")
-                                        )
-                                        st.rerun()
-                                    except Exception as ex:  # noqa: BLE001
-                                        st.error(str(ex))
-                            if not gad_by_key:
-                                st.info("Prototype GAD is unavailable because the source-run feature scaling is missing.")
-                        elif not umap_unavailable:
-                            st.info("At least three saved segments with complete feature vectors are needed to calculate UMAP.")
 
                 if t_clean.open:
                     with t_clean:
