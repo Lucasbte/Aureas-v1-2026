@@ -41,6 +41,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
+import streamlit.components.v1 as components  # noqa: E402
 from matplotlib.patches import Rectangle  # noqa: E402
 
 from aureas.collation import remove_vertical_lines  # noqa: E402
@@ -49,7 +50,8 @@ from aureas.denoising import denoise  # noqa: E402
 from aureas.io import load_audio as _load_audio  # noqa: E402
 from aureas.matlab_compat import spectrogram  # noqa: E402
 from aureas.results import Results  # noqa: E402
-from aureas.saved_classes import SavedClasses, default_folder, file_name_of, segment_key  # noqa: E402
+from aureas.saved_classes import (SavedClasses, default_folder, file_name_of,
+                                 safe_file_name, segment_key)  # noqa: E402
 
 CATEGORIES = ["", "Bird", "Amphibian", "Insect", "Mammal", "Bat", "Primate", "Geophony",
               "Anthropophony", "Noise / artefact", "Unknown biophony"]
@@ -80,7 +82,7 @@ store = SavedClasses(ARGS.saved_classes or default_folder(), search_dirs=[res.pa
 AUDIO_EXT = {".wav", ".flac", ".ogg", ".mp3", ".aif", ".aiff", ".w64"}
 
 
-@st.cache_resource(show_spinner=False)
+@st.cache_data(ttl=300, max_entries=8, show_spinner=False)
 def _audio_index(folders: tuple) -> dict:
     """file name -> path for every recording under ``folders``."""
     idx = {}
@@ -88,7 +90,7 @@ def _audio_index(folders: tuple) -> dict:
         d = Path(d)
         if d.is_dir():
             for f in d.rglob("*"):
-                if f.suffix.lower() in AUDIO_EXT:
+                if f.is_file() and f.suffix.lower() in AUDIO_EXT:
                     idx.setdefault(f.name, str(f))
     return idx
 
@@ -98,7 +100,9 @@ def resolve_audio(path: str) -> str:
     ``--audio-dir`` (or the run's audio_dir)."""
     if Path(path).exists():
         return path
-    folders = tuple(str(d) for d in (ARGS.audio_dir, res.config.get("audio_dir")) if d)
+    folders = tuple(dict.fromkeys(
+        str(d) for d in (ARGS.audio_dir, res.config.get("audio_dir")) if d
+    ))
     return _audio_index(folders).get(file_name_of(path), path)
 
 
@@ -414,6 +418,12 @@ def _bump_store() -> None:
     st.session_state["store_rev"] = _store_rev() + 1
 
 
+def _remember_widget_value(widget_key: str, memory_key: str) -> None:
+    """Mirror a widget value into non-widget state before tab cleanup."""
+    if widget_key in st.session_state:
+        st.session_state[memory_key] = st.session_state[widget_key]
+
+
 @st.cache_data(max_entries=32, show_spinner=False)
 def _sorted_members(run_path: str, cls: int, order: str, ascending: bool) -> pd.DataFrame:
     if order == "Membership":
@@ -447,6 +457,74 @@ def _saved_sidebar_rows(folder: str, rev: int):
     return summ, previews, dominant_frequency
 
 
+@st.cache_data(max_entries=4, show_spinner=False)
+def _cached_saved_segments(folder: str, rev: int) -> pd.DataFrame:
+    frames = [store.load(name) for name in store.names()]
+    frames = [frame for frame in frames if len(frame)]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+@st.cache_data(max_entries=8, show_spinner=False)
+def _saved_class_umap(folder: str, rev: int, name: str):
+    """Return 2D UMAP coordinates for a class's saved features and prototype."""
+    from sklearn.preprocessing import StandardScaler
+    from umap import UMAP
+
+    feats = store.features(name)
+    feature_cols = [column for column in feats.columns if column.startswith("feat_")]
+    if not feature_cols or len(feats) < 3:
+        return None, None
+    values = feats[feature_cols].to_numpy(dtype=float)
+    valid = np.isfinite(values).all(axis=1)
+    if valid.sum() < 3:
+        return None, None
+    valid_feats = feats.loc[valid].reset_index(drop=True)
+    values = values[valid]
+    scaler = StandardScaler()
+    scaled = scaler.fit_transform(values)
+    mapper = UMAP(n_components=2, n_neighbors=min(15, len(scaled) - 1),
+                  min_dist=0.15, metric="euclidean", random_state=42)
+    coordinates = mapper.fit_transform(scaled)
+    info = store.info(name)
+    prototype = info.get("prototype")
+    if prototype is None or len(prototype) != len(feature_cols):
+        prototype_xy = None
+    else:
+        prototype_xy = mapper.transform(scaler.transform(
+            np.asarray(prototype, dtype=float).reshape(1, -1)
+        ))[0]
+    points = pd.DataFrame({"Key": valid_feats["Key"].astype(str),
+                           "UMAP 1": coordinates[:, 0], "UMAP 2": coordinates[:, 1]})
+    return points, prototype_xy
+
+
+@st.cache_data(max_entries=16, show_spinner=False)
+def _saved_class_gads(folder: str, rev: int, name: str):
+    """LAMDA 3-pi GAD of each saved segment to its class feature prototype."""
+    from aureas.lamda import gad_3pi, mads_binomial
+    from aureas.normalization import MinMaxScaler
+
+    d = store.load(name)
+    feats = store.features(name)
+    info = store.info(name)
+    columns = [column for column in feats.columns if column.startswith("feat_")]
+    prototype = info.get("prototype")
+    if not columns or prototype is None or len(prototype) != len(columns):
+        return {}
+    runs = store._run_scaling(name, info, d["SourceRun"].astype(str).unique())
+    scalers = [MinMaxScaler(np.asarray(run["xmin"], float), np.asarray(run["xmax"], float))
+               for run in runs.values() if len(run.get("xmin", [])) == len(columns)]
+    if not scalers:
+        return {}
+    scaler = MinMaxScaler.union(scalers)
+    center = scaler.transform(np.asarray(prototype, float))[None, :]
+    values = feats[columns].to_numpy(dtype=float)
+    valid = np.isfinite(values).all(axis=1)
+    scaled = scaler.transform(values[valid])
+    gads = np.asarray([gad_3pi(mads_binomial(x, center))[0] for x in scaled])
+    return dict(zip(feats.loc[valid, "Key"].astype(str), gads))
+
+
 @st.cache_data(max_entries=8, show_spinner=False)
 def _cached_build_library(folder: str, rev: int):
     return store.build_library()
@@ -467,15 +545,145 @@ def _cached_clusters_csv(run_path: str) -> bytes:
     return res.clusters.drop(columns=["stability", "cohesion"], errors="ignore").to_csv(index=False).encode()
 
 
+@st.cache_data(max_entries=2, show_spinner=False)
+def _cached_demo_folder_zip(folder: str, rev: int, run_path: str, all_segment_audio: bool) -> bytes:
+    """Package the current run and saved classes as a shareable demo ZIP."""
+    import json
+    import zipfile
+    import soundfile as sf
+
+    output = io.BytesIO()
+    errors = []
+    used_names = set()
+    channel = res.config.get("channel", 1)
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        archive.writestr("segments.csv", _cached_export_csv(run_path))
+        archive.writestr("clusters.csv", _cached_clusters_csv(run_path))
+        for class_name in store.names():
+            slug = safe_file_name(class_name)
+            candidate, suffix = slug, 2
+            while candidate.casefold() in used_names:
+                candidate = f"{slug}_{suffix}"
+                suffix += 1
+            used_names.add(candidate.casefold())
+            class_root = f"saved_classes/{candidate}"
+            table = store.load(class_name)
+            info = store.info(class_name)
+            archive.writestr(
+                f"{class_root}/segments.csv",
+                table.to_csv(index=False).encode("utf-8-sig"),
+            )
+            favorite, is_favorite = saved_preview_row(table, info)
+            summary = {
+                "name": class_name,
+                "category": info.get("category", ""),
+                "notes": info.get("notes", ""),
+                "segment_count": int(len(table)),
+                "recording_count": int(table["Path"].nunique()) if len(table) and "Path" in table else 0,
+                "source_runs": sorted(table["SourceRun"].dropna().astype(str).unique().tolist())
+                if len(table) and "SourceRun" in table else [],
+                "favorite_key": info.get("favorite"),
+                "exemplar_is_favorite": bool(is_favorite),
+            }
+            archive.writestr(
+                f"{class_root}/summary.json",
+                json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8"),
+            )
+            if favorite is None:
+                continue
+            exemplar_label = "favorite" if is_favorite else "exemplar"
+            try:
+                image = context(favorite, ctx=1.0)
+                archive.writestr(f"{class_root}/{exemplar_label}_spectrogram.png", image)
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"{class_name}: spectrogram: {ex}")
+            try:
+                audio, sample_rate = clip(
+                    favorite.Path, favorite.Start, favorite.End, 1.0, channel
+                )
+                wav = io.BytesIO()
+                sf.write(wav, audio, sample_rate, format="WAV")
+                archive.writestr(f"{class_root}/{exemplar_label}_audio_1s_padding.wav", wav.getvalue())
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"{class_name}: exemplar audio: {ex}")
+
+            if all_segment_audio:
+                clips_root = f"{class_root}/segments_audio_1s_padding"
+                for index, row in enumerate(table.itertuples(index=False), start=1):
+                    stem = Path(str(row.File)).stem or "segment"
+                    audio_name = f"{index:05d}_{safe_file_name(stem)}_{row.Start:.3f}-{row.End:.3f}.wav"
+                    try:
+                        audio, sample_rate = clip(row.Path, row.Start, row.End, 1.0, channel)
+                        wav = io.BytesIO()
+                        sf.write(wav, audio, sample_rate, format="WAV")
+                        archive.writestr(f"{clips_root}/{audio_name}", wav.getvalue())
+                    except Exception as ex:  # noqa: BLE001
+                        errors.append(f"{class_name}/{audio_name}: {ex}")
+        if errors:
+            archive.writestr("asset_errors.txt", "\n".join(errors).encode("utf-8"))
+    return output.getvalue()
+
+
+def _activity_hour_series(d: pd.DataFrame) -> pd.Series:
+    """Use segment timestamps when available, falling back to filename hour."""
+    dt = (pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d
+          else pd.Series(pd.NaT, index=d.index))
+    start = (pd.to_numeric(d["Start"], errors="coerce").fillna(0) if "Start" in d
+             else pd.Series(0.0, index=d.index))
+    when = dt + pd.to_timedelta(start, unit="s")
+    fallback = (pd.to_numeric(d["Hour"], errors="coerce") if "Hour" in d
+                else pd.Series(np.nan, index=d.index))
+    hour = pd.to_numeric(when.dt.hour.where(when.notna(), fallback), errors="coerce")
+    return hour.where(hour.between(0, 23))
+
+
 def hourly_and_daily(d: pd.DataFrame):
     """Detections per hour of day and per date (from Datetime, else Hour)."""
-    dt = pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d else pd.Series(pd.NaT, index=d.index)
-    start = pd.to_numeric(d["Start"], errors="coerce").fillna(0)
+    dt = (pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d
+          else pd.Series(pd.NaT, index=d.index))
+    start = (pd.to_numeric(d["Start"], errors="coerce").fillna(0) if "Start" in d
+             else pd.Series(0.0, index=d.index))
     when = dt + pd.to_timedelta(start, unit="s")
-    hour = when.dt.hour.where(when.notna(), d.get("Hour"))
-    per_hour = hour.dropna().astype(int).value_counts().reindex(range(24), fill_value=0)
+    hour = _activity_hour_series(d)
+    hour = hour[hour.between(0, 23)].astype(int)
+    per_hour = hour.value_counts().reindex(range(24), fill_value=0)
     per_day = when.dropna().dt.date.value_counts().sort_index()
     return per_hour, per_day
+
+
+def _recording_key(d: pd.DataFrame, saved_classes: bool = False) -> pd.Series:
+    """Stable recording identifier for activity counts."""
+    file_name = (d["File"].astype(str) if "File" in d
+                 else pd.Series(d.index.astype(str), index=d.index))
+    if saved_classes and "SourceRun" in d and "Path" in d:
+        return d["SourceRun"].fillna("").astype(str) + "|" + d["Path"].fillna(file_name).astype(str)
+    if "Path" in d:
+        return d["Path"].fillna(file_name).astype(str)
+    return file_name
+
+
+def _recordings_per_hour(d: pd.DataFrame, saved_classes: bool = False) -> pd.Series:
+    """Count distinct recordings represented by the selected rows per hour."""
+    hour = _activity_hour_series(d)
+    by_recording = pd.DataFrame({"recording": _recording_key(d, saved_classes), "hour": hour}, index=d.index)
+    by_recording = by_recording.dropna(subset=["hour"]).drop_duplicates(["recording", "hour"])
+    by_recording = by_recording[by_recording["hour"].between(0, 23)]
+    return (by_recording["hour"].astype(int).value_counts()
+            .reindex(range(24), fill_value=0).sort_index())
+
+
+def recordings_by_hour(d: pd.DataFrame, saved_classes: bool = False) -> pd.Series:
+    """Count distinct involved recordings by their recording start hour."""
+    dt = (pd.to_datetime(d["Datetime"], errors="coerce") if "Datetime" in d
+          else pd.Series(pd.NaT, index=d.index))
+    fallback = (pd.to_numeric(d["Hour"], errors="coerce") if "Hour" in d
+                else pd.Series(np.nan, index=d.index))
+    hour = pd.to_numeric(dt.dt.hour.where(dt.notna(), fallback), errors="coerce")
+    by_recording = pd.DataFrame({"recording": _recording_key(d, saved_classes), "hour": hour}, index=d.index)
+    by_recording = by_recording.dropna(subset=["hour"]).drop_duplicates("recording")
+    by_recording = by_recording[by_recording["hour"].between(0, 23)]
+    return (by_recording["hour"].astype(int).value_counts()
+            .reindex(range(24), fill_value=0).sort_index())
 
 
 # ------------------------------------------------------------------ header
@@ -565,6 +773,11 @@ _STICKY_CSS = """
     overflow-wrap: anywhere;
     line-height: 1.3;
 }
+[class*="st-key-saved_class_footer"] {
+    position: relative;
+    z-index: 1;
+    margin-top: -5rem !important;
+}
 [data-testid="stHorizontalBlock"]:has(> :nth-child(6)) [data-testid="stCheckbox"] label {
     max-width: 100%;
     overflow: hidden;
@@ -609,6 +822,61 @@ with st.container(key="nav_bar"):
         "Section", ["Clusters", "Recordings", "Segments", "Activity", "Saved classes", "Export"],
         horizontal=True, label_visibility="collapsed", key="nav_tabs",
     )
+components.html(
+    """<script>
+    (() => {
+      try {
+        const doc = window.parent.document;
+        const win = window.parent;
+        const keyPrefix = "aureas.dashboard.scroll.";
+        const currentTab = () => {
+          const nav = doc.querySelector('[class*="st-key-nav_bar"]');
+          const selected = nav && nav.querySelector('[role="radio"][aria-checked="true"]');
+          return selected ? selected.innerText.trim() : null;
+        };
+        const save = () => {
+          const tab = currentTab();
+          if (tab) win.sessionStorage.setItem(keyPrefix + tab, String(win.scrollY));
+        };
+        const saveSidebar = (element) => {
+          const tab = currentTab();
+          const box = element && element.closest('[class*="st-key-sidebar_box_"]');
+          if (tab && box) {
+            const kind = box.className.includes("sidebar_box_sc") ? "Saved classes" : "Clusters";
+            win.sessionStorage.setItem(keyPrefix + "sidebar." + kind, String(box.scrollTop));
+          }
+        };
+        if (!win.__aureasScrollMemoryInstalled) {
+          win.__aureasScrollMemoryInstalled = true;
+          win.addEventListener("scroll", save, {passive: true});
+          doc.addEventListener("scroll", (event) => saveSidebar(event.target), true);
+          doc.addEventListener("pointerdown", (event) => {
+            if (event.target.closest('[class*="st-key-nav_bar"] [role="radio"]')) {
+              save();
+              doc.querySelectorAll('[class*="st-key-sidebar_box_"]').forEach(saveSidebar);
+            }
+          }, true);
+        }
+        const tab = currentTab();
+        const saved = tab && Number(win.sessionStorage.getItem(keyPrefix + tab));
+        if (Number.isFinite(saved)) {
+          setTimeout(() => win.scrollTo({top: saved, behavior: "auto"}), 120);
+        }
+        if (tab === "Clusters" || tab === "Saved classes") {
+          const scrollKey = keyPrefix + "sidebar." + tab;
+          const sidebarTop = Number(win.sessionStorage.getItem(scrollKey));
+          if (Number.isFinite(sidebarTop)) setTimeout(() => {
+            const selector = tab === "Clusters" ? "sidebar_box_cl" : "sidebar_box_sc";
+            const box = doc.querySelector(`[class*="st-key-${selector}"]`);
+            if (box) box.scrollTop = sidebarTop;
+          }, 160);
+        }
+      } catch (_) { /* Scroll memory is best-effort across Streamlit reruns. */ }
+    })();
+    </script>""",
+    height=1,
+    scrolling=False,
+)
 st.markdown("<style>" + _STICKY_CSS + "</style>", unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- clusters
@@ -617,7 +885,13 @@ if active_tab == "Clusters":
                 "Frequency": ("fdom_median", True)}
     left, right = st.columns([1, 3.2], gap="medium")
     with left:
-        sort = st.selectbox("Sort clusters by", list(CL_SORTS), key="cl_sort_by")
+        cl_sort_key, cl_sort_memory = "cl_sort_by", "_cl_sort_by_memory"
+        if cl_sort_key not in st.session_state:
+            st.session_state[cl_sort_key] = st.session_state.get(cl_sort_memory, "Size")
+        sort = st.selectbox(
+            "Sort clusters by", list(CL_SORTS), key=cl_sort_key,
+            on_change=_remember_widget_value, args=(cl_sort_key, cl_sort_memory),
+        )
         key = CL_SORTS[sort]
         cl = res.clusters.sort_values(key[0], ascending=key[1])
         options = cl["Class"].tolist()
@@ -651,10 +925,12 @@ if active_tab == "Clusters":
                 segment_detail(seg.loc[int(row.representative)], f"rep_{sel}")
 
             st.markdown("#### Members")
-            SORT_MEM, SORT_FDOM, SORT_SEL = "Membership", "Dominant frequency", "Selected/Deselected"
+            SORT_MEM, SORT_FDOM = "Membership", "Dominant frequency"
+            SORT_SEL, SORT_SAVED = "Selected/Deselected", "Saved/Unsaved"
             DIR_OPTS = {SORT_MEM: ["Descending", "Ascending"],
                         SORT_FDOM: ["Ascending", "Descending"],
-                        SORT_SEL: ["Selected first", "Deselected first"]}
+                        SORT_SEL: ["Selected first", "Deselected first"],
+                        SORT_SAVED: ["Saved first", "Unsaved first"]}
             page_key = f"page_{sel}"
             picked_key = f"picked_{sel}"  # selection kept across pages (checkbox state is not)
             snap_key = f"selsnap_{sel}"
@@ -662,11 +938,24 @@ if active_tab == "Clusters":
             hist_key = f"pick_hist_{sel}"
             if picked_key not in st.session_state:
                 st.session_state[picked_key] = set()
+            pending_deselect_key = f"pending_deselect_{sel}"
+            pending_deselect = st.session_state.pop(pending_deselect_key, set())
+            if pending_deselect:
+                selected_now = set(st.session_state.get(picked_key, set()))
+                selected_now.difference_update(pending_deselect)
+                st.session_state[picked_key] = selected_now
+                for sid in pending_deselect:
+                    st.session_state[pick_key(sid)] = False
+                st.session_state[hist_key] = []
             picked_set = st.session_state[picked_key]
 
             def _reset_view(c):
                 st.session_state[f"page_{c}"] = 1
                 st.session_state.pop(f"selsnap_{c}", None)
+
+            def _remember_cluster_control(widget_key, memory_key, c):
+                _remember_widget_value(widget_key, memory_key)
+                _reset_view(c)
 
             def _go(c, p):
                 st.session_state[f"page_{c}"] = p
@@ -675,15 +964,40 @@ if active_tab == "Clusters":
                 st.session_state[f"page_{c}"] = st.session_state[f"pagebox_{where}_{c}"]
 
             c1, c2, c3, c4 = st.columns([2, 2, 2, 3.2])
-            order = c1.selectbox("Sort by", [SORT_MEM, SORT_FDOM, SORT_SEL], key=f"sortby_{sel}",
-                                 on_change=_reset_view, args=(sel,))
-            direction = c2.selectbox("Direction", DIR_OPTS[order], key=f"dir_{sel}_{order}",
-                                     on_change=_reset_view, args=(sel,))
-            per_page = c3.select_slider("Per page", [12, 24, 48, 96, 192], value=48,
-                                        key=f"pp_{sel}", on_change=_reset_view, args=(sel,))
-            c4.caption("The number on each tile is its membership. Sort by membership, ascending, to see "
-                       "where the cluster's edges are; if those members look like a different sound, "
-                       "the cluster is mixed.")
+            order_key, order_memory = f"sortby_{sel}", f"_sortby_mem_{sel}"
+            if order_key not in st.session_state:
+                st.session_state[order_key] = st.session_state.get(order_memory, SORT_MEM)
+            order = c1.selectbox(
+                "Sort by", [SORT_MEM, SORT_FDOM, SORT_SEL, SORT_SAVED], key=order_key,
+                on_change=_remember_cluster_control, args=(order_key, order_memory, sel),
+            )
+            direction_key = f"dir_{sel}_{order}"
+            direction_memory = f"_{direction_key}"
+            if direction_key not in st.session_state:
+                st.session_state[direction_key] = st.session_state.get(
+                    direction_memory, DIR_OPTS[order][0]
+                )
+            direction = c2.selectbox(
+                "Direction", DIR_OPTS[order], key=direction_key,
+                on_change=_remember_cluster_control,
+                args=(direction_key, direction_memory, sel),
+            )
+            page_size_key, page_size_memory = f"pp_{sel}", f"_pp_mem_{sel}"
+            if page_size_key not in st.session_state:
+                st.session_state[page_size_key] = st.session_state.get(page_size_memory, 48)
+            per_page = c3.select_slider(
+                "Per page", [12, 24, 48, 96, 192], key=page_size_key,
+                on_change=_remember_cluster_control,
+                args=(page_size_key, page_size_memory, sel),
+            )
+            hide_key, hide_memory = f"hide_saved_{sel}", f"_hide_saved_mem_{sel}"
+            if hide_key not in st.session_state:
+                st.session_state[hide_key] = st.session_state.get(hide_memory, False)
+            hide_saved = c4.checkbox(
+                "Hide saved segments", key=hide_key,
+                on_change=_remember_cluster_control, args=(hide_key, hide_memory, sel),
+                help="Remove segments already included in any saved class from this member list.",
+            )
 
             # Render the section title, summary, and member controls before making
             # any sidebar thumbnails on a cold cache.
@@ -699,9 +1013,16 @@ if active_tab == "Clusters":
                         st.session_state.pop("member", None)
                         st.rerun()
 
-            ascending = direction == "Ascending"
+            ascending = direction in ("Ascending", "Unsaved first")
+            saved_keys = _saved_keys_map(str(store.folder), _store_rev())
             if order in (SORT_MEM, SORT_FDOM):
                 mem_all = _sorted_members(str(res.path), sel, order, ascending)
+            elif order == SORT_SAVED:
+                mem_all = _sorted_members(str(res.path), sel, SORT_MEM, False).copy()
+                is_saved = segment_key(mem_all).astype(str).isin(saved_keys)
+                mem_all = (mem_all.assign(_saved=is_saved.to_numpy())
+                                   .sort_values("_saved", ascending=ascending, kind="mergesort")
+                                   .drop(columns="_saved"))
             else:
                 # The order is held while you tick, so tiles do not jump around under the cursor;
                 # "Re-sort" applies the current selection.
@@ -719,6 +1040,10 @@ if active_tab == "Clusters":
                           help="Move the segments you have ticked (or unticked) since the last sort.")
                 r2.caption("Order is held while you tick so the tiles stay put; click Re-sort to apply "
                            "your latest selection.")
+
+            if hide_saved and len(mem_all):
+                unsaved_mask = ~segment_key(mem_all).astype(str).isin(saved_keys)
+                mem_all = mem_all.loc[unsaved_mask]
 
             n_total = len(mem_all)
             n_pages = max(1, -(-n_total // per_page))
@@ -804,14 +1129,21 @@ if active_tab == "Clusters":
                           disabled=not can_range, key=f"pickrng_{sel}", width="stretch",
                           help="Tick (or untick) two segments on this page, then click here to apply to everything between them.")
                 p4.caption(f"{len(picked_set)} selected · page {page} of {n_pages}")
-            saved_keys = _saved_keys_map(str(store.folder), _store_rev())
             mem_keys = segment_key(mem).tolist() if len(mem) else []
 
-            def _select_member(sid):
+            def _select_member(sid, current_page):
+                st.session_state[page_key] = current_page
+                st.session_state[f"pagebox_top_{sel}"] = current_page
+                st.session_state[f"pagebox_bottom_{sel}"] = current_page
                 st.session_state["member"] = sid
                 st.session_state.pop("quick_play", None)
 
-            def _quick_play(sid):
+            def _quick_play(sid, current_page):
+                # Keep pagination pinned when the play button triggers a
+                # fragment rerun, including for the first row after paging.
+                st.session_state[page_key] = current_page
+                st.session_state[f"pagebox_top_{sel}"] = current_page
+                st.session_state[f"pagebox_bottom_{sel}"] = current_page
                 st.session_state["quick_play"] = sid
                 st.session_state["quick_play_auto"] = True
 
@@ -845,13 +1177,13 @@ if active_tab == "Clusters":
                             actions = st.columns([2.2, 1], gap="small")
                             actions[0].button(
                                 f"{star}\u2922 {r.MembershipAssigned:.2f}", key=f"m_{sel}_{sid}",
-                                on_click=_select_member, args=(sid,),
+                                on_click=_select_member, args=(sid, page),
                                 type="primary" if sid == active_member else "secondary",
                                 width="stretch",
                             )
                             actions[1].button(
                                 "\u25b6", key=f"qp_{sel}_{sid}",
-                                on_click=_quick_play, args=(sid,),
+                                on_click=_quick_play, args=(sid, page),
                                 type="primary" if sid == quick_play_id else "secondary",
                                 width="stretch", help="Quick play audio",
                             )
@@ -909,6 +1241,8 @@ if active_tab == "Clusters":
             def _do_add(ids_to_add):
                 try:
                     added, dup = store.add(sc_name, res, ids_to_add, source_class=sel, category=sc_cat)
+                    if st.session_state.get(f"hide_saved_{sel}", False):
+                        st.session_state[pending_deselect_key] = set(ids_to_add)
                     msg = f"Added {added} segment(s) to '{sc_name.strip()}'"
                     if dup:
                         msg += f" ({dup} were already there)"
@@ -983,143 +1317,187 @@ if active_tab == "Clusters":
 
 # -------------------------------------------------------------- recordings
 elif active_tab == "Recordings":
-    rec = (seg.groupby("Path", sort=False)
-              .agg(File=("File", "first"), n=("SegmentID", "size"))
-              .reset_index())
-    rec["Folder"] = rec["Path"].map(lambda p: Path(p).parent.name)
-    many_folders = rec["Folder"].nunique() > 1
-    paths = rec["Path"].tolist()
-    info = rec.set_index("Path")
+    recording_source = st.radio("Data from", ["Clusters", "Saved Classes"], horizontal=True,
+                               key="recordings_source")
+    recording_class_col = "Class" if recording_source == "Clusters" else "SavedClass"
+    recording_data = (seg if recording_source == "Clusters" else
+                      _cached_saved_segments(str(store.folder), _store_rev()))
+    saved_names = store.names()
+    required_recording_columns = {
+        "Path", "File", "SegmentID", "Start", "End", "FminVoc", "FmaxVoc",
+        "MembershipAssigned", recording_class_col,
+    }
+    missing_recording_columns = (sorted(required_recording_columns - set(recording_data.columns))
+                                 if not recording_data.empty else [])
+    if missing_recording_columns:
+        st.warning("Cannot draw the recording view because required columns are missing: "
+                   + ", ".join(missing_recording_columns) + ".")
+    if recording_data.empty or missing_recording_columns:
+        if recording_data.empty and not missing_recording_columns:
+            st.info("There are no saved class segments to display yet."
+                    if recording_source == "Saved Classes" else "There are no segments in this run.")
+    else:
+        def _recording_label(value):
+            return label_of(value) if recording_source == "Clusters" else str(value)
 
-    def _fmt(p):
-        r = info.loc[p]
-        return f"{r.Folder}/{r.File}  ({r.n} segments)" if many_folders else f"{r.File}  ({r.n} segments)"
+        def _recording_colour(value):
+            if recording_source == "Clusters":
+                return class_colour(value)
+            return class_colour(saved_names.index(str(value)) + 2)
+        rec = (recording_data.groupby("Path", sort=False)
+                  .agg(File=("File", "first"), n=("SegmentID", "size"))
+                  .reset_index())
+        rec["Folder"] = rec["Path"].map(lambda p: Path(p).parent.name)
+        many_folders = rec["Folder"].nunique() > 1
+        paths = rec["Path"].tolist()
+        info = rec.set_index("Path")
 
-    if st.session_state.get("rec_path") not in paths:
-        st.session_state["rec_path"] = paths[0]
+        def _fmt(p):
+            r = info.loc[p]
+            return f"{r.Folder}/{r.File}  ({r.n} segments)" if many_folders else f"{r.File}  ({r.n} segments)"
 
-    def _step(d):
-        i = paths.index(st.session_state["rec_path"])
-        st.session_state["rec_path"] = paths[(i + d) % len(paths)]
+        rec_path_key = f"rec_path_{recording_source}"
+        if st.session_state.get(rec_path_key) not in paths:
+            st.session_state[rec_path_key] = paths[0]
 
-    c0, c1, c2 = st.columns([0.6, 6, 0.6], vertical_alignment="bottom")
-    c0.button("◀", on_click=_step, args=(-1,), width="stretch", help="Previous recording")
-    c1.selectbox("Recording", paths, format_func=_fmt, key="rec_path")
-    c2.button("▶", on_click=_step, args=(1,), width="stretch", help="Next recording")
-    path = st.session_state["rec_path"]
-    rs = seg[seg["Path"] == path].sort_values("Start")
+        def _step(d):
+            i = paths.index(st.session_state[rec_path_key])
+            st.session_state[rec_path_key] = paths[(i + d) % len(paths)]
 
-    try:
-        dur = audio_duration(path)
-    except Exception as e:  # noqa: BLE001
-        st.error(f"Cannot open the audio: {e}")
-        dur = None
-    if dur:
-        fs_rec = int(rs["SampleRate"].iloc[0]) if "SampleRate" in rs and len(rs) else 44100
-        o1, o2 = st.columns(2)
-        win = o1.slider("Time window (s)", 0.0, round(dur, 2),
-                        (0.0, round(min(dur, 60.0), 2)), step=0.5, key=f"win_{path}")
-        fr = o2.slider("Frequency (kHz)", 0.0, fs_rec / 2000, (0.0, fs_rec / 2000), step=0.5,
-                       key=f"fr_{path}")
-        present = sorted(rs["Class"].unique())
-        o3, o4, o5 = st.columns([5, 1.3, 1.3], vertical_alignment="bottom")
-        show_cls = o3.multiselect("Classes", present, default=[c for c in present if c != 1],
-                                  format_func=label_of, key=f"rc_{path}",
-                                  help="NIC (grey, dashed) is hidden by default")
-        show_text = o4.checkbox("Class names", value=True, key="rec_text")
-        min_m = o5.number_input("Min. membership", 0.0, 1.0, 0.0, 0.05, key="rec_minm")
+        c0, c1, c2 = st.columns([0.6, 6, 0.6], vertical_alignment="bottom")
+        c0.button("◀", on_click=_step, args=(-1,), width="stretch", help="Previous recording")
+        c1.selectbox("Recording", paths, format_func=_fmt, key=rec_path_key)
+        c2.button("▶", on_click=_step, args=(1,), width="stretch", help="Next recording")
+        path = st.session_state[rec_path_key]
+        rs = recording_data[recording_data["Path"] == path].sort_values("Start").reset_index(drop=True)
 
-        vis = rs[rs["Class"].isin(show_cls) & (rs["MembershipAssigned"] >= min_m)
-                 & (rs["End"] >= win[0]) & (rs["Start"] <= win[1])]
-        boxes = tuple((float(r.Start), float(r.End), float(r.FminVoc), float(r.FmaxVoc),
-                       class_colour(r.Class),
-                       (str(int(r.Class)) if label_of(r.Class).startswith(("Class", "NIC"))
-                        else label_of(r.Class)),
-                       bool(r.Class == 1))
-                      for r in vis.itertuples())
-        with st.spinner("Drawing spectrogram…"):
-            png = recording_png(path, float(win[0]), float(win[1]), fr[0] * 1000, fr[1] * 1000,
-                                boxes, show_text, res.config.get("channel", 1), _spec_mode())
-        st.image(png, width="stretch")
-
-        # legend: colour, class, segments in this window
-        counts = vis["Class"].value_counts()
-        if len(counts):
-            items = "".join(
-                f"<span style='display:inline-block;margin:2px 14px 2px 0;white-space:nowrap'>"
-                f"<span style='display:inline-block;width:12px;height:12px;background:{class_colour(c)};"
-                f"border-radius:2px;margin-right:5px;vertical-align:-1px'></span>"
-                f"{label_of(c)} · {counts[c]}</span>"
-                for c in sorted(counts.index, key=lambda c: -counts[c]))
-            st.markdown(f"<div style='font-size:0.85rem'>{items}</div>", unsafe_allow_html=True)
-        else:
-            st.caption("No segments of the selected classes in this window.")
-
-        x, fs = clip(path, float(win[0]), float(win[1]), 0.0, res.config.get("channel", 1))
-        st.audio(x, sample_rate=fs)
-
-        st.markdown(f"##### Segments in this window ({len(vis)})")
-        cols = ["SegmentID", "Start", "End", "Fdom", "FminVoc", "FmaxVoc", "Class", "MembershipAssigned"]
-        tv = vis[cols].assign(Name=vis["Class"].map(label_of))
-        ev = st.dataframe(tv, hide_index=True, width="stretch", height=260,
-                          on_select="rerun", selection_mode="multi-row", key=f"rectable_{path}")
-        selected_table_rows = tv.iloc[ev.selection.rows] if ev.selection.rows else tv.iloc[0:0]
-        selected_ids = selected_table_rows["SegmentID"].astype(int).tolist()
-        st.caption(f"{len(selected_ids)} segment(s) selected. Select table rows, then save them to a class "
-                   "or show a segment's spectrogram.")
-
-        if selected_ids:
-            detail_cols = st.columns([2, 1, 2], vertical_alignment="bottom")
-            detail_id = detail_cols[0].selectbox(
-                "Segment for details", selected_ids, format_func=lambda sid: (
-                    f"Segment {sid} · {seg.loc[sid, 'Start']:.2f}–{seg.loc[sid, 'End']:.2f} s"
-                ), key=f"rec_detail_pick_{path}",
+        try:
+            dur = audio_duration(path)
+        except Exception as e:  # noqa: BLE001
+            st.error(f"Cannot open the audio: {e}")
+            dur = None
+        if dur:
+            fs_rec = int(rs["SampleRate"].iloc[0]) if "SampleRate" in rs and len(rs) else 44100
+            o1, o2 = st.columns(2)
+            win = o1.slider("Time window (s)", 0.0, round(dur, 2),
+                            (0.0, round(min(dur, 60.0), 2)), step=0.5,
+                            key=f"win_{recording_source}_{path}")
+            fr = o2.slider("Frequency (kHz)", 0.0, fs_rec / 2000, (0.0, fs_rec / 2000), step=0.5,
+                           key=f"fr_{recording_source}_{path}")
+            present = sorted(rs[recording_class_col].dropna().unique(),
+                             key=(_recording_label if recording_source == "Saved Classes" else None))
+            o3, o4, o5 = st.columns([5, 1.3, 1.3], vertical_alignment="bottom")
+            default_classes = ([c for c in present if c != 1]
+                               if recording_source == "Clusters" else present)
+            show_cls = o3.multiselect(
+                "Clusters" if recording_source == "Clusters" else "Saved classes",
+                present, default=default_classes, format_func=_recording_label,
+                key=f"rc_{recording_source}_{path}",
+                help="NIC (grey, dashed) is hidden by default" if recording_source == "Clusters" else None,
             )
-            show_detail = detail_cols[1].button(
-                "Show spectrogram details", key=f"rec_show_detail_{path}", width="stretch"
-            )
-            if show_detail:
-                st.session_state[f"rec_detail_segment_{path}"] = int(detail_id)
-            active_detail = st.session_state.get(f"rec_detail_segment_{path}")
-            if active_detail in selected_ids:
-                segment_detail(seg.loc[int(active_detail)], f"rec_{active_detail}")
+            show_text = o4.checkbox("Class names", value=True, key=f"rec_text_{recording_source}")
+            min_m = o5.number_input("Min. membership", 0.0, 1.0, 0.0, 0.05,
+                                    key=f"rec_minm_{recording_source}")
 
-        saved_names = store.names()
-        new_saved_class = "➕ New saved class"
-        save_cols = st.columns([2, 2, 1.5, 1.5], vertical_alignment="bottom")
-        destination = save_cols[0].selectbox(
-            "Save to class", [new_saved_class] + saved_names,
-            key=f"rec_save_target_{path}",
-        )
-        if destination == new_saved_class:
-            class_name = save_cols[1].text_input(
-                "New class name", placeholder="e.g. Leucostethus jota call",
-                key=f"rec_save_name_{path}",
-            )
-            category = save_cols[2].selectbox("Category", CATEGORIES, key=f"rec_save_cat_{path}")
-        else:
-            class_name, category = destination, None
-            save_cols[1].caption(f"Add to '{destination}'")
-            save_cols[2].caption(store.info(destination).get("category") or "No category")
-        save_clicked = save_cols[3].button(
-            f"Save {len(selected_ids)} segment(s)", type="primary",
-            disabled=not selected_ids, key=f"rec_save_{path}", width="stretch",
-        )
-        if save_clicked:
-            if not class_name.strip():
-                st.warning("Give the saved class a name first.")
-            elif destination == new_saved_class and class_name.strip() in saved_names:
-                st.warning(f"'{class_name.strip()}' already exists; choose it in the list to add to it.")
+            vis = rs[rs[recording_class_col].isin(show_cls) & (rs["MembershipAssigned"] >= min_m)
+                     & (rs["End"] >= win[0]) & (rs["Start"] <= win[1])].reset_index(drop=True)
+            boxes = tuple((float(r.Start), float(r.End), float(r.FminVoc), float(r.FmaxVoc),
+                           _recording_colour(getattr(r, recording_class_col)),
+                           _recording_label(getattr(r, recording_class_col)),
+                           bool(recording_source == "Clusters" and r.Class == 1))
+                          for r in vis.itertuples())
+            with st.spinner("Drawing spectrogram…"):
+                png = recording_png(path, float(win[0]), float(win[1]), fr[0] * 1000, fr[1] * 1000,
+                                    boxes, show_text, res.config.get("channel", 1), _spec_mode())
+            st.image(png, width="stretch")
+
+            # legend: colour, class, segments in this window
+            counts = vis[recording_class_col].value_counts()
+            if len(counts):
+                items = "".join(
+                    f"<span style='display:inline-block;margin:2px 14px 2px 0;white-space:nowrap'>"
+                    f"<span style='display:inline-block;width:12px;height:12px;background:{_recording_colour(c)};"
+                    f"border-radius:2px;margin-right:5px;vertical-align:-1px'></span>"
+                    f"{_recording_label(c)} · {counts[c]}</span>"
+                    for c in sorted(counts.index, key=lambda c: -counts[c]))
+                st.markdown(f"<div style='font-size:0.85rem'>{items}</div>", unsafe_allow_html=True)
             else:
-                try:
-                    added, duplicate = store.add(class_name, res, selected_ids, category=category)
-                    _bump_store()
-                    msg = f"Saved {added} segment(s) to '{class_name.strip()}'"
-                    if duplicate:
-                        msg += f" ({duplicate} already in that class)"
-                    st.success(msg + ".")
-                except Exception as ex:  # noqa: BLE001
-                    st.error(str(ex))
+                st.caption("No segments of the selected classes in this window.")
+
+            x, fs = clip(path, float(win[0]), float(win[1]), 0.0, res.config.get("channel", 1))
+            st.audio(x, sample_rate=fs)
+
+            st.markdown(f"##### Segments in this window ({len(vis)})")
+            cols = ["SegmentID", "Start", "End", "Fdom", "FminVoc", "FmaxVoc", "Class", "MembershipAssigned"]
+            if recording_source == "Saved Classes":
+                cols += ["SavedClass", "SourceRun"]
+            tv = vis[cols].copy()
+            tv["Name"] = vis[recording_class_col].map(_recording_label).to_numpy()
+            ev = st.dataframe(tv, hide_index=True, width="stretch", height=260,
+                              on_select="rerun", selection_mode="multi-row",
+                              key=f"rectable_{recording_source}_{path}")
+            selected_table_rows = tv.iloc[ev.selection.rows] if ev.selection.rows else tv.iloc[0:0]
+            selected_ids = selected_table_rows["SegmentID"].astype(int).tolist()
+            table_action = ("save them to a class or show a segment's spectrogram"
+                            if recording_source == "Clusters" else "show a segment's spectrogram")
+            st.caption(f"{len(selected_ids)} segment(s) selected. Select table rows, then {table_action}.")
+
+            if selected_ids:
+                detail_cols = st.columns([2, 1, 2], vertical_alignment="bottom")
+                selected_positions = list(ev.selection.rows)
+                detail_id = detail_cols[0].selectbox(
+                    "Segment for details", selected_positions, format_func=lambda pos: (
+                        f"Segment {int(vis.iloc[pos].SegmentID)} · "
+                        f"{vis.iloc[pos].Start:.2f}–{vis.iloc[pos].End:.2f} s"
+                        + (f" · {vis.iloc[pos].SavedClass} ({vis.iloc[pos].SourceRun})"
+                           if recording_source == "Saved Classes" else "")
+                    ), key=f"rec_detail_pick_{recording_source}_{path}",
+                )
+                show_detail = detail_cols[1].button(
+                    "Show spectrogram details", key=f"rec_show_detail_{recording_source}_{path}", width="stretch"
+                )
+                if show_detail:
+                    st.session_state[f"rec_detail_segment_{recording_source}_{path}"] = int(detail_id)
+                active_detail = st.session_state.get(f"rec_detail_segment_{recording_source}_{path}")
+                if active_detail in selected_positions:
+                    segment_detail(vis.iloc[int(active_detail)], f"rec_{recording_source}_{active_detail}")
+
+            if recording_source == "Clusters":
+                new_saved_class = "➕ New saved class"
+                save_cols = st.columns([2, 2, 1.5, 1.5], vertical_alignment="bottom")
+                destination = save_cols[0].selectbox(
+                    "Save to class", [new_saved_class] + saved_names,
+                    key=f"rec_save_target_{path}",
+                )
+                if destination == new_saved_class:
+                    class_name = save_cols[1].text_input(
+                        "New class name", placeholder="e.g. Leucostethus jota call",
+                        key=f"rec_save_name_{path}",
+                    )
+                    category = save_cols[2].selectbox("Category", CATEGORIES, key=f"rec_save_cat_{path}")
+                else:
+                    class_name, category = destination, None
+                    save_cols[1].caption(f"Add to '{destination}'")
+                    save_cols[2].caption(store.info(destination).get("category") or "No category")
+                save_clicked = save_cols[3].button(
+                    f"Save {len(selected_ids)} segment(s)", type="primary",
+                    disabled=not selected_ids, key=f"rec_save_{path}", width="stretch",
+                )
+                if save_clicked:
+                    if not class_name.strip():
+                        st.warning("Give the saved class a name first.")
+                    elif destination == new_saved_class and class_name.strip() in saved_names:
+                        st.warning(f"'{class_name.strip()}' already exists; choose it in the list to add to it.")
+                    else:
+                        try:
+                            added, duplicate = store.add(class_name, res, selected_ids, category=category)
+                            _bump_store()
+                            msg = f"Saved {added} segment(s) to '{class_name.strip()}'"
+                            if duplicate:
+                                msg += f" ({duplicate} already in that class)"
+                            st.success(msg + ".")
+                        except Exception as ex:  # noqa: BLE001
+                            st.error(str(ex))
 
 # ---------------------------------------------------------------- segments
 elif active_tab == "Segments":
@@ -1143,27 +1521,242 @@ elif active_tab == "Segments":
 
 # ---------------------------------------------------------------- activity
 elif active_tab == "Activity":
-    if (seg["Hour"] == 0).all() and seg["Datetime"].isna().all():
-        st.info("Recording times could not be read from the file names, so there is no activity pattern.")
+    activity_source = st.radio("Data from", ["Clusters", "Saved Classes"], horizontal=True,
+                               key="activity_source")
+    if activity_source == "Clusters":
+        activity_data = seg
+        activity_class_col = "Class"
+        activity_names = sorted(activity_data[activity_class_col].unique())
+        activity_default = res.clusters.sort_values("n_segments", ascending=False)["Class"].tolist()
+        activity_default = [c for c in activity_default if c != 1][:6]
+        activity_label = label_of
     else:
-        default = res.clusters.sort_values("n_segments", ascending=False)["Class"]
-        default = [c for c in default if c != 1][:6]
-        pick = st.multiselect("Clusters", sorted(seg["Class"].unique()), default=default,
-                              format_func=label_of, key="act")
+        activity_data = _cached_saved_segments(str(store.folder), _store_rev())
+        activity_class_col = "SavedClass"
+        if activity_data.empty:
+            activity_names = []
+            activity_default = []
+        else:
+            activity_names = sorted(activity_data[activity_class_col].dropna().unique(), key=str.casefold)
+            activity_default = (activity_data[activity_class_col].value_counts().head(6).index.tolist())
+        activity_label = str
+
+    has_time_fields = "Datetime" in activity_data or "Hour" in activity_data
+    if activity_data.empty:
+        st.info("There are no saved class segments to display yet."
+                if activity_source == "Saved Classes" else "There are no segments in this run.")
+    elif not has_time_fields or not _activity_hour_series(activity_data).notna().any():
+        st.info("Recording times could not be read from the available Datetime or Hour columns, "
+                "so there is no activity pattern.")
+    else:
+        pick = st.multiselect("Clusters" if activity_source == "Clusters" else "Saved classes",
+                              activity_names, default=activity_default,
+                              format_func=activity_label, key="act")
         per = st.radio("Count", ["Detections", "Detections per recording"], horizontal=True)
-        d = seg[seg["Class"].isin(pick)]
-        tab = d.groupby(["Hour", "Class"]).size().unstack(fill_value=0).reindex(range(24), fill_value=0)
+        d = activity_data[activity_data[activity_class_col].isin(pick)].copy()
+        d["_ActivityHour"] = _activity_hour_series(d)
+        tab = (d.dropna(subset=["_ActivityHour"])
+               .groupby(["_ActivityHour", activity_class_col]).size().unstack(fill_value=0)
+               .reindex(range(24), fill_value=0))
         if per.endswith("recording"):
-            nrec = seg.groupby("Hour")["File"].nunique().reindex(range(24)).replace(0, np.nan)
+            nrec = _recordings_per_hour(d.dropna(subset=["_ActivityHour"]),
+                                         saved_classes=activity_source == "Saved Classes")
+            nrec = nrec.reindex(range(24)).replace(0, np.nan)
             tab = tab.div(nrec, axis=0).fillna(0)
-        tab.columns = [label_of(c) for c in tab.columns]
+        tab.columns = [activity_label(c) for c in tab.columns]
         st.bar_chart(tab, x_label="Hour of day", y_label=per)
-        sites = seg["Site"].dropna().unique() if "Site" in seg else []
-        if len(sites) > 1:
-            st.markdown("##### By site")
-            pv = d.assign(Name=d["Class"].map(label_of)).pivot_table(
-                index="Site", columns="Name", values="SegmentID", aggfunc="count", fill_value=0)
-            st.dataframe(pv, width="stretch")
+        recording_hours = recordings_by_hour(d, saved_classes=activity_source == "Saved Classes")
+        st.markdown("##### Recording times by hour of day")
+        st.bar_chart(recording_hours.rename("Recordings"),
+                     x_label="Recording start hour", y_label="Recordings")
+        if activity_source == "Clusters":
+            d["_activity_run"] = res.path.name if res.path else "Current run"
+            cluster_categories = (
+                res.labels.set_index("Class")["Category"].to_dict()
+                if "Category" in res.labels else {}
+            )
+            d["_activity_category"] = d["Class"].map(cluster_categories)
+        else:
+            d["_activity_run"] = d["SourceRun"].fillna("").replace("", "Unknown run")
+            saved_categories = store.summary().set_index("Name")["Category"].to_dict()
+            d["_activity_category"] = d["SavedClass"].map(saved_categories)
+        d["_activity_category"] = (d["_activity_category"].fillna("").astype(str).str.strip()
+                                   .replace("", "Uncategorized"))
+        source_groups = d[["_activity_run", "_activity_category"]].drop_duplicates()
+        if len(source_groups):
+            pv_raw = d.assign(Name=d[activity_class_col].map(activity_label)).pivot_table(
+                index=["_activity_run", "_activity_category"], columns="Name",
+                values="SegmentID", aggfunc="count", fill_value=0)
+            if len(source_groups) > 1:
+                st.markdown("##### By source run and category")
+                pv_display = pv_raw.copy()
+                pv_display.index = pd.MultiIndex.from_arrays(
+                    [
+                        [str(run).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                         for run in pv_raw.index.get_level_values("_activity_run")],
+                        pv_raw.index.get_level_values("_activity_category"),
+                    ],
+                    names=["Source run", "Category"],
+                )
+                st.dataframe(pv_display, width="stretch")
+
+            st.markdown("##### Polar detections by class and category")
+            category_names = sorted(d["_activity_category"].dropna().astype(str).unique())
+            category_cmap = plt.get_cmap("tab20")
+            category_colors = {
+                category: category_cmap(i % category_cmap.N)
+                for i, category in enumerate(category_names)
+            }
+            for source_run in pv_raw.index.get_level_values("_activity_run").unique():
+                run_data = pv_raw.xs(source_run, level="_activity_run")
+                categories = [category for category in run_data.index.tolist()]
+                category_rows = []
+                for category in categories:
+                    counts = run_data.loc[category].sort_values(ascending=False)
+                    counts = counts[counts > 0]
+                    if not counts.empty:
+                        category_rows.append((str(category), counts))
+                if not category_rows:
+                    continue
+
+                theme_base = st.get_option("theme.base")
+                theme = getattr(st.context, "theme", {}) or {}
+                if not hasattr(theme, "get"):
+                    theme = {}
+                theme_base = theme.get("base", theme_base)
+                background_color = (theme.get("backgroundColor")
+                                    or theme.get("background_color")
+                                    or st.get_option("theme.backgroundColor"))
+                if background_color:
+                    br, bg, bb = matplotlib.colors.to_rgb(background_color)
+                    dark_mode = 0.2126 * br + 0.7152 * bg + 0.0722 * bb < 0.5
+                else:
+                    # Only an explicit dark setting should select white text.
+                    # Treat auto/unset as light when no resolved theme colors
+                    # are available, so labels remain visible in light mode.
+                    dark_mode = str(theme_base).lower() == "dark"
+                # A saturated teal remains legible against both Streamlit's
+                # white and very dark blue backgrounds, even when the active
+                # browser theme is not exposed to the Python runtime.
+                text_color = "#007C91"
+                # Longer category names get a wider separator, preventing their
+                # labels from colliding where adjacent groups meet.
+                display_categories = {
+                    category: category.replace("Unknown biophony", "Unknown\nbiophony")
+                    for category, _ in category_rows
+                }
+                group_gaps = [min(0.8, max(0.3, len(category) * 0.025))
+                              for category, _ in category_rows]
+                gap_total = sum(group_gaps)
+                if gap_total > 2 * np.pi * 0.3:
+                    group_gaps = [gap * (2 * np.pi * 0.3 / gap_total)
+                                  for gap in group_gaps]
+                short_run = str(source_run).replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+                short_run = short_run.rsplit("_", 1)[-1]
+                combined = []
+                for (category, counts), group_gap in zip(category_rows, group_gaps):
+                    for label, value in counts.items():
+                        if value > 0:
+                            combined.append((category, str(label), float(value)))
+                combined_count = len(combined)
+                if combined_count:
+                    combined_slot = (2 * np.pi - sum(group_gaps)) / combined_count
+                    combined_fig, combined_ax = plt.subplots(
+                        figsize=(11, 11), subplot_kw={"projection": "polar"}
+                    )
+                    combined_fig.patch.set_alpha(0)
+                    combined_ax.set_facecolor("none")
+                    combined_ax.set_theta_offset(np.pi / 2)
+                    combined_ax.set_theta_direction(-1)
+                    combined_ax.set_yscale("log")
+
+                    cursor = 0.0
+                    bar_angles = []
+                    bar_values = []
+                    bar_colors = []
+                    bar_labels = []
+                    for (category, counts), group_gap in zip(category_rows, group_gaps):
+                        for label, value in counts.items():
+                            if value > 0:
+                                bar_angles.append(cursor + combined_slot / 2)
+                                bar_values.append(float(value))
+                                bar_colors.append(category_colors.get(category, category_cmap(0)))
+                                bar_labels.append(str(label))
+                                cursor += combined_slot
+                        cursor += group_gap
+
+                    combined_ax.bar(
+                        bar_angles, bar_values, width=combined_slot * 0.88, bottom=1,
+                        color=bar_colors, edgecolor=("#302a24" if dark_mode else "white"),
+                        linewidth=0.8, alpha=0.96,
+                    )
+                    max_count = max(bar_values)
+                    label_pad = max(3.0, max_count * 0.4)
+                    label_radius = 1 + max_count + label_pad
+                    combined_ax.set_xticks(bar_angles)
+                    combined_ax.set_xticklabels([])
+                    combined_ax.xaxis.grid(False)
+                    combined_ax.tick_params(axis="x", length=0)
+                    combined_ax.set_axisbelow(True)
+                    for angle in bar_angles:
+                        combined_ax.plot(
+                            [angle, angle], [1, 1 + max_count],
+                            color=text_color, alpha=0.16, linewidth=0.6, zorder=0,
+                        )
+                    combined_ax.set_rlabel_position(-15)
+                    for angle, value, label in zip(bar_angles, bar_values, bar_labels):
+                        shown_angle = (90 - np.degrees(angle)) % 360
+                        rotation = shown_angle
+                        align = "left"
+                        if 90 < shown_angle < 270:
+                            rotation = shown_angle + 180
+                            align = "right"
+                        combined_ax.text(
+                            angle, label_radius, label,
+                            ha=align, va="center", rotation=rotation,
+                            rotation_mode="anchor", fontsize=7, color=text_color,
+                            clip_on=False,
+                        )
+
+                    radial_ticks = [0]
+                    magnitude = 1
+                    while magnitude <= max_count:
+                        radial_ticks.extend(
+                            tick for tick in (magnitude, 2 * magnitude, 5 * magnitude)
+                            if tick <= max_count
+                        )
+                        magnitude *= 10
+                    if radial_ticks[-1] != max_count:
+                        radial_ticks.append(int(max_count))
+                    radial_ticks = sorted(set(radial_ticks))
+                    combined_ax.set_yticks([1 + tick for tick in radial_ticks])
+                    combined_ax.set_yticklabels([str(tick) for tick in radial_ticks],
+                                                color=text_color, fontsize=7)
+                    combined_ax.tick_params(axis="y", colors=text_color)
+                    combined_ax.set_ylim(1, label_radius + max(1.0, max_count * 0.12))
+                    combined_ax.yaxis.grid(True, color=text_color, alpha=0.2)
+                    combined_ax.spines["polar"].set_visible(False)
+                    combined_fig.suptitle(short_run, y=0.98, color=text_color,
+                                          fontweight="bold")
+                    legend_handles = [
+                        matplotlib.patches.Patch(
+                            facecolor=category_colors[category],
+                            label=display_categories[category].replace("\n", " "),
+                        )
+                        for category, _ in category_rows
+                    ]
+                    combined_fig.legend(
+                        handles=legend_handles, loc="upper center",
+                        bbox_to_anchor=(0.5, 0.94), ncol=min(4, len(legend_handles)),
+                        frameon=False, labelcolor=text_color, fontsize=8,
+                    )
+                    combined_fig.tight_layout(rect=(0.02, 0.02, 0.98, 0.86))
+                    combined_buffer = io.BytesIO()
+                    combined_fig.savefig(combined_buffer, format="png", transparent=True,
+                                         bbox_inches="tight", dpi=200)
+                    combined_buffer.seek(0)
+                    st.image(combined_buffer.getvalue(), width="stretch")
+                    plt.close(combined_fig)
 
 # ----------------------------------------------------------- saved classes
 elif active_tab == "Saved classes":
@@ -1181,9 +1774,14 @@ elif active_tab == "Saved classes":
             # The summary is cheap; representative rows and their spectrograms
             # are loaded after the main panel has rendered its first controls.
             summ = store.summary().set_index("Name")
-            sc_sort = st.selectbox("Sort saved classes by",
-                                   ["Name", "Segments", "Category", "Dominant frequency"],
-                                   key="sc_sort_by")
+            sc_sort_key, sc_sort_memory = "sc_sort_by", "_sc_sort_by_memory"
+            if sc_sort_key not in st.session_state:
+                st.session_state[sc_sort_key] = st.session_state.get(sc_sort_memory, "Name")
+            sc_sort = st.selectbox(
+                "Sort saved classes by", ["Name", "Segments", "Category", "Dominant frequency"],
+                key=sc_sort_key, on_change=_remember_widget_value,
+                args=(sc_sort_key, sc_sort_memory),
+            )
             if sc_sort == "Segments":
                 ordered_names = summ.sort_values("Segments", ascending=False, kind="mergesort").index.tolist()
             elif sc_sort == "Category":
@@ -1271,12 +1869,186 @@ elif active_tab == "Saved classes":
                         if _sidebar_item(png, n, f"scb_{n}", n == st.session_state["sc_sel"], cap):
                             st.session_state["sc_sel"] = n
                             st.session_state.pop("sc_member", None)
-                            st.rerun()
-                folder_slot.caption(f"Folder: `{store.folder}`")
+                            st.rerun(scope="fragment")
+                with folder_slot.container(key="saved_class_footer"):
+                    if st.button(
+                        "Recalculate all prototypes", key="sc_recalculate_prototypes",
+                        help="Recompute each saved class prototype from its stored segment features and rebuild the search library.",
+                        width="stretch",
+                    ):
+                        with st.spinner("Recalculating saved class prototypes…"):
+                            updated, skipped, problems = store.recalculate_prototypes()
+                        _bump_store()
+                        st.success(f"Recalculated {len(updated)} saved class prototype(s).")
+                        for class_name, reason in skipped.items():
+                            st.warning(f"{class_name}: {reason}.")
+                        for class_name, reason in problems.items():
+                            st.warning(f"{class_name}: {reason}.")
+                    st.caption(f"Folder: `{store.folder}`")
 
-                t_clean, t_table, t_time, t_search, t_exp = st.tabs(
-                    ["Segments", "Table", "Temporal pattern", "Search new recordings", "Export"],
-                    key=f"saved_subtab_{name}", on_change="rerun")
+                saved_tabs_key = f"saved_subtab_{name}"
+                saved_tabs_memory = f"_saved_subtab_memory_{name}"
+                if saved_tabs_key not in st.session_state:
+                    st.session_state[saved_tabs_key] = st.session_state.get(saved_tabs_memory, 0)
+                t_clean, t_table, t_time, t_umap, t_search, t_exp = st.tabs(
+                    ["Segments", "Table", "Temporal pattern", "Feature UMAP",
+                     "Search new recordings", "Export"],
+                    key=saved_tabs_key, on_change="rerun")
+                for tab_index, tab_view in enumerate(
+                    (t_clean, t_table, t_time, t_umap, t_search, t_exp)
+                ):
+                    if tab_view.open:
+                        st.session_state[saved_tabs_memory] = tab_index
+                        break
+
+                if t_umap.open:
+                    with t_umap:
+                        st.markdown("Narrow either UMAP dimension to frame a group of points. Select framed "
+                                    "segments in the table to move them into another saved class. The star "
+                                    "marks this class's feature prototype.")
+                        umap_unavailable = False
+                        try:
+                            umap_points, prototype_xy = _saved_class_umap(
+                                str(store.folder), _store_rev(), name
+                            )
+                        except ImportError:
+                            umap_points, prototype_xy = None, None
+                            umap_unavailable = True
+                            st.error("UMAP requires the `umap-learn` package. Install the updated Aureas dependencies.")
+                        if umap_points is not None:
+                            umap_data = d[["Key", "SourceClass", "SourceRun", "File", "Start", "End",
+                                           "FminVoc", "FmaxVoc", "Fdom"]].copy()
+                            umap_data["Key"] = umap_data["Key"].astype(str)
+                            umap_data = umap_data.merge(umap_points, on="Key", how="inner")
+                            gad_by_key = _saved_class_gads(str(store.folder), _store_rev(), name)
+                            umap_data["GAD to prototype"] = umap_data["Key"].map(gad_by_key)
+                            def _padded_umap_bounds(values):
+                                low, high = float(values.min()), float(values.max())
+                                span = high - low
+                                pad = max(span * 0.06, abs(low) * 0.01, 0.05)
+                                return low - pad, high + pad
+
+                            x_values = umap_data["UMAP 1"].to_numpy()
+                            y_values = umap_data["UMAP 2"].to_numpy()
+                            if prototype_xy is not None:
+                                x_values = np.append(x_values, prototype_xy[0])
+                                y_values = np.append(y_values, prototype_xy[1])
+                            xlo, xhi = _padded_umap_bounds(x_values)
+                            ylo, yhi = _padded_umap_bounds(y_values)
+                            x_controls = st.columns(2)
+                            x_range = x_controls[0].slider(
+                                "UMAP 1 window", min_value=xlo, max_value=xhi, value=(xlo, xhi),
+                                key=f"umap_x_{name}_{_store_rev()}",
+                            )
+                            y_range = x_controls[1].slider(
+                                "UMAP 2 window", min_value=ylo, max_value=yhi, value=(ylo, yhi),
+                                key=f"umap_y_{name}_{_store_rev()}",
+                            )
+                            in_frame = umap_data[
+                                umap_data["UMAP 1"].between(*x_range)
+                                & umap_data["UMAP 2"].between(*y_range)
+                            ].reset_index(drop=True)
+                            prototype_in_frame = (
+                                prototype_xy is not None
+                                and x_range[0] <= prototype_xy[0] <= x_range[1]
+                                and y_range[0] <= prototype_xy[1] <= y_range[1]
+                            )
+                            if prototype_xy is not None and not prototype_in_frame:
+                                st.caption("The prototype is outside the current frame; widen the UMAP windows to see it.")
+                            fig_umap, ax_umap = plt.subplots(figsize=(9, 7))
+                            fig_umap.patch.set_alpha(0)
+                            ax_umap.set_facecolor("none")
+                            point_gad = pd.to_numeric(in_frame["GAD to prototype"], errors="coerce")
+                            if point_gad.notna().any():
+                                scatter = ax_umap.scatter(
+                                    in_frame["UMAP 1"], in_frame["UMAP 2"], c=point_gad,
+                                    cmap="viridis", vmin=0, vmax=1, s=42, alpha=0.86,
+                                    edgecolors="none",
+                                )
+                                colorbar = fig_umap.colorbar(scatter, ax=ax_umap, pad=0.03)
+                                colorbar.set_label("LAMDA GAD to prototype", color="#007C91")
+                                colorbar.ax.tick_params(colors="#007C91")
+                            else:
+                                ax_umap.scatter(
+                                    in_frame["UMAP 1"], in_frame["UMAP 2"], s=42,
+                                    color="#007C91", alpha=0.82, edgecolors="none",
+                                )
+                            if prototype_xy is not None:
+                                ax_umap.scatter(
+                                    [prototype_xy[0]], [prototype_xy[1]], marker="*", s=300,
+                                    color="#ff7f50", edgecolors="black", linewidths=0.8,
+                                    label="Saved class prototype", zorder=5,
+                                )
+                            ax_umap.set_xlim(x_range)
+                            ax_umap.set_ylim(y_range)
+                            ax_umap.set_xlabel("UMAP 1", color="#007C91")
+                            ax_umap.set_ylabel("UMAP 2", color="#007C91")
+                            ax_umap.tick_params(colors="#007C91")
+                            ax_umap.grid(color="#007C91", alpha=0.16)
+                            for spine in ax_umap.spines.values():
+                                spine.set_color("#007C91")
+                            ax_umap.legend(frameon=False, labelcolor="#007C91")
+                            fig_umap.tight_layout()
+                            umap_buffer = io.BytesIO()
+                            fig_umap.savefig(umap_buffer, format="png", transparent=True,
+                                             bbox_inches="tight", dpi=200)
+                            umap_buffer.seek(0)
+                            st.image(umap_buffer.getvalue(), width="stretch")
+                            plt.close(fig_umap)
+                            st.markdown(f"##### Points in frame ({len(in_frame)})")
+                            table_cols = ["Key", "File", "Start", "End", "FminVoc", "FmaxVoc", "Fdom",
+                                          "SourceRun", "SourceClass", "GAD to prototype", "UMAP 1", "UMAP 2"]
+                            selection_key = (f"sc_umap_rows_{name}_{_store_rev()}_"
+                                             f"{x_range[0]:.5f}_{x_range[1]:.5f}_"
+                                             f"{y_range[0]:.5f}_{y_range[1]:.5f}")
+                            event = st.dataframe(
+                                in_frame[table_cols].rename(
+                                    columns={"FminVoc": "Fmin", "FmaxVoc": "Fmax"}
+                                ), hide_index=True, width="stretch", height=300,
+                                on_select="rerun", selection_mode="multi-row", key=selection_key,
+                            )
+                            chosen = in_frame.iloc[event.selection.rows] if event.selection.rows else in_frame.iloc[0:0]
+                            st.caption(f"{len(chosen)} framed segment(s) selected.")
+                            destinations = [candidate for candidate in names if candidate != name]
+                            new_option = "➕ New saved class"
+                            target = st.selectbox(
+                                "Move selected segments to", [new_option] + destinations,
+                                key=f"umap_move_target_{name}",
+                            )
+                            if target == new_option:
+                                target_name = st.text_input(
+                                    "New saved class name", key=f"umap_move_name_{name}",
+                                    placeholder="e.g. Species repertoire variant",
+                                )
+                                target_category = st.selectbox(
+                                    "Category", CATEGORIES, key=f"umap_move_category_{name}",
+                                )
+                            else:
+                                target_name, target_category = target, None
+                            if st.button(
+                                f"Move {len(chosen)} selected segment(s)",
+                                key=f"umap_move_{name}", type="primary", disabled=chosen.empty,
+                            ):
+                                if not target_name.strip():
+                                    st.warning("Enter a name for the new saved class.")
+                                else:
+                                    try:
+                                        moved, duplicate = store.move_segments(
+                                            name, target_name.strip(), chosen["Key"].tolist(),
+                                            category=target_category,
+                                        )
+                                        _bump_store()
+                                        st.session_state["sc_msg"] = (
+                                            f"Moved {moved} segment(s) from '{name}' to '{target_name.strip()}'"
+                                            + (f" ({duplicate} already existed there)." if duplicate else ".")
+                                        )
+                                        st.rerun()
+                                    except Exception as ex:  # noqa: BLE001
+                                        st.error(str(ex))
+                            if not gad_by_key:
+                                st.info("Prototype GAD is unavailable because the source-run feature scaling is missing.")
+                        elif not umap_unavailable:
+                            st.info("At least three saved segments with complete feature vectors are needed to calculate UMAP.")
 
                 if t_clean.open:
                     with t_clean:
@@ -1290,9 +2062,16 @@ elif active_tab == "Saved classes":
                             sc_page_key = f"sc_page_{name}"
                             keep_key = lambda k: f"keep_{name}_{k}"  # noqa: E731
                             sc_hist_key = f"sc_hist_{name}"
+                            sc_unkept_key = f"sc_unkept_{name}"
+                            if sc_unkept_key not in st.session_state:
+                                st.session_state[sc_unkept_key] = set()
 
                             def _sc_reset_view(n):
                                 st.session_state[f"sc_page_{n}"] = 1
+
+                            def _remember_sc_control(widget_key, memory_key, n):
+                                _remember_widget_value(widget_key, memory_key)
+                                _sc_reset_view(n)
 
                             def _sc_go(n, p):
                                 st.session_state[f"sc_page_{n}"] = p
@@ -1301,12 +2080,33 @@ elif active_tab == "Saved classes":
                                 st.session_state[f"sc_page_{n}"] = st.session_state[f"sc_pagebox_{where}_{n}"]
 
                             c1, c2, c3, c4 = st.columns([2, 2, 2, 3.2])
-                            order = c1.selectbox("Sort by", list(SC_SORTS), key=f"scord_{name}",
-                                                 on_change=_sc_reset_view, args=(name,))
-                            direction = c2.selectbox("Direction", SC_SORTS[order][1], key=f"scdir_{name}_{order}",
-                                                     on_change=_sc_reset_view, args=(name,))
-                            per_page = c3.select_slider("Per page", [12, 24, 48, 96, 192], value=48,
-                                                        key=f"scn_{name}", on_change=_sc_reset_view, args=(name,))
+                            order_key, order_memory = f"scord_{name}", f"_scord_mem_{name}"
+                            if order_key not in st.session_state:
+                                st.session_state[order_key] = st.session_state.get(order_memory, "As added")
+                            order = c1.selectbox(
+                                "Sort by", list(SC_SORTS), key=order_key,
+                                on_change=_remember_sc_control,
+                                args=(order_key, order_memory, name),
+                            )
+                            direction_key = f"scdir_{name}_{order}"
+                            direction_memory = f"_{direction_key}"
+                            if direction_key not in st.session_state:
+                                st.session_state[direction_key] = st.session_state.get(
+                                    direction_memory, SC_SORTS[order][1][0]
+                                )
+                            direction = c2.selectbox(
+                                "Direction", SC_SORTS[order][1], key=direction_key,
+                                on_change=_remember_sc_control,
+                                args=(direction_key, direction_memory, name),
+                            )
+                            page_size_key, page_size_memory = f"scn_{name}", f"_scn_mem_{name}"
+                            if page_size_key not in st.session_state:
+                                st.session_state[page_size_key] = st.session_state.get(page_size_memory, 48)
+                            per_page = c3.select_slider(
+                                "Per page", [12, 24, 48, 96, 192], key=page_size_key,
+                                on_change=_remember_sc_control,
+                                args=(page_size_key, page_size_memory, name),
+                            )
                             c4.caption("Untick segments (or untick two and click Select range) to remove them or "
                                        "move them to another saved class below.")
 
@@ -1314,6 +2114,16 @@ elif active_tab == "Saved classes":
                             asc = direction == "Ascending"
                             if sort_col is None:
                                 dv_all = d if asc else d.iloc[::-1]
+                            elif order == "Membership":
+                                gads = _saved_class_gads(str(store.folder), _store_rev(), name)
+                                dv_all = d.copy()
+                                dv_all["_prototype_gad"] = dv_all["Key"].astype(str).map(gads)
+                                dv_all = dv_all.sort_values(
+                                    "_prototype_gad", ascending=asc, na_position="last",
+                                    kind="mergesort",
+                                ).drop(columns="_prototype_gad")
+                                if not gads:
+                                    st.info("Prototype GAD sorting is unavailable because source-run scaling is missing.")
                             else:
                                 dv_all = d.sort_values(sort_col, ascending=asc, kind="mergesort")
 
@@ -1326,12 +2136,16 @@ elif active_tab == "Saved classes":
                             p_start = (sc_page - 1) * per_page
                             p_end = min(p_start + per_page, n_total)
                             dv = dv_all.iloc[p_start:p_end]
+                            saved_gads = _saved_class_gads(str(store.folder), _store_rev(), name)
                             keys = dv["Key"].tolist()
                             all_keys = d["Key"].tolist()
+                            unkept = set(st.session_state.get(sc_unkept_key, set()))
                             for k in keys:
-                                st.session_state.setdefault(keep_key(k), True)
+                                if keep_key(k) not in st.session_state:
+                                    st.session_state[keep_key(k)] = k not in unkept
 
-                            drop = [k for k in all_keys if not st.session_state.get(keep_key(k), True)]
+                            drop = [k for k in all_keys
+                                    if k in unkept or not st.session_state.get(keep_key(k), True)]
 
                             def _sc_pager(where):
                                 span = f"{p_start + 1}–{p_end} of {n_total}" if n_total else "no segments"
@@ -1355,11 +2169,23 @@ elif active_tab == "Saved classes":
                             _sc_pager("top")
 
                             def _keep(ks, value):
+                                unkept_now = set(st.session_state.get(sc_unkept_key, set()))
                                 for k in ks:
                                     st.session_state[keep_key(k)] = value
+                                    if value:
+                                        unkept_now.discard(k)
+                                    else:
+                                        unkept_now.add(k)
+                                st.session_state[sc_unkept_key] = unkept_now
                                 st.session_state[sc_hist_key] = []
 
                             def _on_keep_change(k):
+                                unkept_now = set(st.session_state.get(sc_unkept_key, set()))
+                                if st.session_state.get(keep_key(k), True):
+                                    unkept_now.discard(k)
+                                else:
+                                    unkept_now.add(k)
+                                st.session_state[sc_unkept_key] = unkept_now
                                 hist = [x for x in st.session_state.get(sc_hist_key, []) if x != k]
                                 hist.append(k)
                                 st.session_state[sc_hist_key] = hist[-2:]
@@ -1391,17 +2217,26 @@ elif active_tab == "Saved classes":
                                 _bump_store()
                                 for k in drop:
                                     st.session_state.pop(keep_key(k), None)
+                                st.session_state[sc_unkept_key] = (
+                                    set(st.session_state.get(sc_unkept_key, set())) - set(drop)
+                                )
                                 st.session_state.pop(sc_hist_key, None)
                                 st.session_state.pop("sc_member", None)
                                 st.session_state["sc_msg"] = f"Removed {n} segment(s) from '{name}'."
                                 st.rerun()
                             if "sc_msg" in st.session_state:
                                 st.success(st.session_state.pop("sc_msg"))
-                            def _select_sc_member(k):
+                            def _select_sc_member(k, current_page):
+                                st.session_state[sc_page_key] = current_page
+                                st.session_state[f"sc_pagebox_top_{name}"] = current_page
+                                st.session_state[f"sc_pagebox_bottom_{name}"] = current_page
                                 st.session_state["sc_member"] = k
                                 st.session_state.pop("sc_quick_play", None)
 
-                            def _sc_quick_play(k):
+                            def _sc_quick_play(k, current_page):
+                                st.session_state[sc_page_key] = current_page
+                                st.session_state[f"sc_pagebox_top_{name}"] = current_page
+                                st.session_state[f"sc_pagebox_bottom_{name}"] = current_page
                                 st.session_state["sc_quick_play"] = k
                                 st.session_state["sc_quick_play_auto"] = True
 
@@ -1429,16 +2264,19 @@ elif active_tab == "Saved classes":
                                             st.image(png, width="stretch")
                                         with st.container(key=f"segment_actions_sc_{name}_{r.Key}"):
                                             actions = st.columns([2.2, 1], gap="small")
+                                            prototype_gad = saved_gads.get(str(r.Key))
                                             actions[0].button(
-                                                f"\u2922 {r.MembershipAssigned:.2f}", key=f"scm_{name}_{r.Key}",
-                                                on_click=_select_sc_member, args=(r.Key,),
+                                                f"\u2922 {prototype_gad:.2f}" if prototype_gad is not None else "\u2922 —",
+                                                key=f"scm_{name}_{r.Key}",
+                                                on_click=_select_sc_member, args=(r.Key, sc_page),
                                                 type="primary" if r.Key == active_sc_member else "secondary",
                                                 width="stretch",
-                                                help=f"{r.File} Â· from {r.SourceRun}, cluster {r.SourceClass}",
+                                                help=f"LAMDA GAD to this saved class prototype · {r.File} · "
+                                                     f"from {r.SourceRun}, source cluster {r.SourceClass}",
                                             )
                                             actions[1].button(
                                                 "\u25b6", key=f"scqp_{name}_{r.Key}",
-                                                on_click=_sc_quick_play, args=(r.Key,),
+                                                on_click=_sc_quick_play, args=(r.Key, sc_page),
                                                 type="primary" if r.Key == sc_quick_play_id else "secondary",
                                                 width="stretch", help="Quick play audio",
                                             )
@@ -1463,7 +2301,7 @@ elif active_tab == "Saved classes":
                                                      width="stretch"):
                                             store.set_favorite(name, None if is_fav else r.Key)
                                             _bump_store()
-                                            st.rerun()
+                                            st.rerun(scope="fragment")
                                         try:
                                             segment_detail(r, f"sc_{name}")
                                         except Exception as ex:  # noqa: BLE001
@@ -1502,6 +2340,9 @@ elif active_tab == "Saved classes":
                                         _bump_store()
                                         for k in drop:
                                             st.session_state.pop(keep_key(k), None)
+                                        st.session_state[sc_unkept_key] = (
+                                            set(st.session_state.get(sc_unkept_key, set())) - set(drop)
+                                        )
                                         st.session_state.pop(sc_hist_key, None)
                                         st.session_state.pop("sc_member", None)
                                         msg = f"Moved {added} segment(s) from '{name}' to '{mv_name.strip()}'"
@@ -1536,7 +2377,7 @@ elif active_tab == "Saved classes":
                                              width="stretch"):
                                     store.set_favorite(name, None if is_fav else r.Key)
                                     _bump_store()
-                                    st.rerun()
+                                    st.rerun(scope="fragment")
                                 try:
                                     segment_detail(r, f"sctable_{name}")
                                 except Exception as ex:  # noqa: BLE001
@@ -1602,4 +2443,29 @@ elif active_tab == "Export":
                        file_name=meta["csv"], mime="text/csv")
     st.download_button("Download cluster summary", _cached_clusters_csv(str(res.path)),
                        file_name="clusters.csv", mime="text/csv")
+    st.markdown("#### Demo folders")
+    st.caption("Each ZIP contains the run CSV and cluster summary, plus a folder for each saved class "
+               "with its segment table, summary, and a one-second-padded spectrogram and audio clip "
+               "for the favorite segment (or the class's representative if no favorite is set).")
+    demo_cols = st.columns(2)
+    for col, include_all, label, zip_name in (
+        (demo_cols[0], False, "Prepare demo folder", "aureas_demo_folder.zip"),
+        (demo_cols[1], True, "Prepare demo folder with all clips", "aureas_demo_folder_all_segments.zip"),
+    ):
+        zip_state_key = f"demo_zip_{int(include_all)}_{_store_rev()}"
+        if col.button(label, key=f"demo_prepare_{int(include_all)}", width="stretch"):
+            try:
+                with st.spinner("Building demo ZIP… this can take a while for large libraries."):
+                    st.session_state[zip_state_key] = _cached_demo_folder_zip(
+                        str(store.folder), _store_rev(), str(res.path), include_all
+                    )
+            except Exception as ex:  # noqa: BLE001
+                col.error(f"Could not build the demo ZIP: {ex}")
+        zip_data = st.session_state.get(zip_state_key)
+        if zip_data is not None:
+            col.download_button(
+                "Download ZIP", zip_data, file_name=zip_name,
+                mime="application/zip", key=f"demo_download_{int(include_all)}_{_store_rev()}",
+                width="stretch",
+            )
     st.caption(f"Run folder: `{res.path}`  ·  Sonotype library: `{store.folder}`")

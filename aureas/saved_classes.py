@@ -308,6 +308,29 @@ class SavedClasses:
         self.write_library()
         return n
 
+    def recalculate_prototypes(self) -> tuple[list[str], dict[str, str], dict[str, str]]:
+        """Rebuild every saved class prototype from its stored feature vectors."""
+        updated, skipped = [], {}
+        for name in self.names():
+            feats = self.features(name)
+            fcols = [column for column in feats.columns if column.startswith("feat_")]
+            if feats.empty or not fcols:
+                skipped[name] = "no stored feature vectors"
+                continue
+            values = feats[fcols].to_numpy(dtype=float)
+            if not np.isfinite(values).all():
+                skipped[name] = "feature vectors contain non-finite values"
+                continue
+            info = self.info(name)
+            info["prototype"] = values.mean(axis=0).tolist()
+            info["n"] = int(len(values))
+            info.setdefault("history", []).append(dict(
+                action="recalculate_prototype", n=int(len(values)), at=_now()))
+            self._write_info(name, info)
+            updated.append(name)
+        problems = self.write_library()
+        return updated, skipped, problems
+
     def move_segments(self, source: str, target: str, keys,
                       category: str | None = None, notes: str | None = None) -> tuple[int, int]:
         """Move segments identified by ``keys`` from ``source`` to ``target``
@@ -371,6 +394,23 @@ class SavedClasses:
         self._write_info(target, tgt_info)
 
         self.remove_segments(source, list(moved_df["Key"]))
+        # Rebuild both means from the stored feature rows after the transfer;
+        # this prevents accumulated inverse-mean rounding from drifting.
+        for class_name in (source, target):
+            moved_info = self.info(class_name)
+            moved_features = self.features(class_name)
+            moved_cols = [column for column in moved_features.columns
+                          if column.startswith("feat_")]
+            if moved_features.empty or not moved_cols:
+                moved_info["prototype"], moved_info["n"] = None, 0
+            else:
+                matrix = moved_features[moved_cols].to_numpy(dtype=float)
+                if not np.isfinite(matrix).all():
+                    raise ValueError(f"cannot recalculate '{class_name}': non-finite feature values")
+                moved_info["prototype"] = matrix.mean(axis=0).tolist()
+                moved_info["n"] = int(len(matrix))
+            self._write_info(class_name, moved_info)
+        self.write_library()
         return int(len(to_add)), int(dup.sum())
 
     def update_info(self, name: str, category: str, notes: str) -> None:
